@@ -401,6 +401,39 @@ fn failed_refresh_retains_last_sample_and_fresh_respects_origin_backoff() {
     );
 }
 #[test]
+fn a_plan_that_reports_no_limits_replaces_the_retained_sample() {
+    let mut fixture = Fixture::new();
+    fixture.set("SUB2API_BASE_URL", "https://relay.invalid");
+    fixture.set("SUB2API_API_KEY", "synthetic");
+    let mut options = ProbeOptions {
+        agent_filter: Some("sub2api".into()),
+        cache_dir: Some(fixture.dir.path().join("cache")),
+        now_ms: Some(NOW),
+        fresh: true,
+        ..ProbeOptions::default()
+    };
+    let capped = Recording::new(|_| {
+        response(
+            200,
+            &json!({"mode":"quota_limited","quota":{"limit":10,"used":4,"remaining":6,"unit":"USD"}}),
+        )
+    });
+    let first = probe_with_options(&fixture.env, &capped, &options);
+    assert_eq!(first.outcomes[0].status, ProbeStatus::Ok);
+    assert_eq!(first.accounts.len(), 1);
+    options.now_ms = Some(NOW + 1000);
+    let unlimited = Recording::new(|_| {
+        response(
+            200,
+            &json!({"mode":"unrestricted","planName":"Pool","remaining":-1,"unit":"USD","subscription":{"daily_limit_usd":null}}),
+        )
+    });
+    let after = probe_with_options(&fixture.env, &unlimited, &options);
+    assert!(after.accounts.is_empty(), "{after:?}");
+    assert_eq!(after.diagnostics[0].code, DiagnosticCode::UnsupportedTier);
+}
+
+#[test]
 fn debug_is_redacted_and_scopes_do_not_depend_on_oauth_tokens() {
     let secret = "never-print-this";
     let claude = providers::claude::parse_credentials_json(

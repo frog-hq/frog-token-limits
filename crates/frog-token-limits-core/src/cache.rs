@@ -111,7 +111,12 @@ pub(super) fn probe(
         }
     }
     let mut report = live();
-    if let Some(previous) = old {
+    let answered_without_limits = !report.diagnostics.is_empty()
+        && report
+            .diagnostics
+            .iter()
+            .all(|d| d.code == DiagnosticCode::UnsupportedTier);
+    if let Some(previous) = old.filter(|_| !answered_without_limits) {
         match report.outcomes[0].status {
             ProbeStatus::Failed if !previous.accounts.is_empty() => {
                 report.accounts = previous.accounts;

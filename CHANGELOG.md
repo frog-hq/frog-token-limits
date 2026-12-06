@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.2
+
+- A provider that answers with `unsupportedTier` only no longer keeps the previous cached accounts, so a plan that dropped its limits stops showing the old ones.
+
 ## 0.2.1
 
 - sub2api: a subscription group without limits (`remaining: -1`) and a quota-limited key without quota or rate limits report `unsupportedTier` instead of a negative balance or a parse failure. A wallet `balance` is still read as is.
