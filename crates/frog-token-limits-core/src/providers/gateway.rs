@@ -64,10 +64,34 @@ pub(super) fn probe_gateway(
     let agent = &target.agent;
     let base = validated_base(&target.base_url)
         .ok_or_else(|| ProviderDiagnostic::new(agent, DiagnosticCode::GatewayUnreachable))?;
+    let key_digest = crate::model::hex(&Sha256::digest(target.token.trim().as_bytes()));
+    let key = crate::model::hex(&Sha256::digest(format!("{base}:{key_digest}").as_bytes()));
+    let mut account = crate::cache::gateway(&key, agent, sample, deadline, || {
+        fetch(target, &base, transport, sample, deadline)
+    })
+    .map_err(|mut diag| {
+        diag.agent.clone_from(agent);
+        diag
+    })?;
+    account.agent.clone_from(agent);
+    let origin = base.origin().ascii_serialization();
+    account.account_scope =
+        account_scope_hash(agent, &format!("{origin}:{key_digest}"), sample.salt);
+    Ok(account)
+}
+
+fn fetch(
+    target: &GatewayTarget,
+    base: &Url,
+    transport: &dyn HttpTransport,
+    sample: crate::Sample<'_>,
+    deadline: crate::Deadline,
+) -> Result<AccountQuota, ProviderDiagnostic> {
+    let agent = &target.agent;
     let named = ADAPTERS
         .iter()
         .any(|a| a.host.is_some() && a.host == base.host_str());
-    let origin = base.origin().ascii_serialization();
+
     let root = base.as_str().trim_end_matches('/');
     let root = root.strip_suffix("/v1").unwrap_or(root);
     let mut diagnostic = ProviderDiagnostic::new(agent, DiagnosticCode::ParseFailed);
@@ -106,10 +130,7 @@ pub(super) fn probe_gateway(
             return Err(diagnostic);
         }
         let json = serde_json::from_slice(&response.body).map_err(|_| diagnostic.clone())?;
-        if let Some(mut account) = (adapter.parse)(agent, &json, sample.observed()) {
-            let key_digest = crate::model::hex(&Sha256::digest(target.token.trim().as_bytes()));
-            account.account_scope =
-                account_scope_hash(agent, &format!("{origin}:{key_digest}"), sample.salt);
+        if let Some(account) = (adapter.parse)(agent, &json, sample.observed()) {
             return Ok(account);
         }
     }

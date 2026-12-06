@@ -84,6 +84,16 @@ impl QuotaLane {
     #[must_use]
     pub fn projected_at(&self, now_ms: i64) -> Self {
         let mut next = self.clone();
+        if next.id.is_empty()
+            || next.id.len() > 32
+            || !next
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b":_-.".contains(&b))
+        {
+            let digest = Sha256::digest(next.id.as_bytes());
+            next.id = format!("lane:{}", hex(&digest[..12]));
+        }
         if let Some(reset_ms) = self.resets_at_ms
             && reset_ms <= now_ms
         {
@@ -381,4 +391,11 @@ pub(crate) fn calendar_month_seconds(now_ms: i64) -> Option<u64> {
         .to_zoned(jiff::tz::TimeZone::UTC)
         .date();
     Some(u64::try_from(date.days_in_month()).ok()? * 86_400)
+}
+
+pub(crate) fn provider_scope(agent: &str, id: &str, salt: Option<&[u8]>) -> Option<String> {
+    if id.contains(['@', '/', '\\']) || id.chars().any(char::is_control) {
+        return None;
+    }
+    account_scope_hash(agent, id, salt)
 }

@@ -7,7 +7,7 @@ use crate::{
     http::{HttpRequest, HttpTransport},
     model::{
         AccountQuota, DiagnosticCode, ProbeSource, ProviderDiagnostic, QuotaAmount, QuotaLane,
-        account_scope_hash, dollars_to_micros, parse_timestamp_ms, percent_to_bps, slugify,
+        dollars_to_micros, parse_timestamp_ms, percent_to_bps, provider_scope, slugify,
     },
     providers::gateway::{GatewayTarget, is_official_provider_host, probe_gateway},
 };
@@ -445,7 +445,7 @@ pub fn parse_oauth_usage_response(
             observed_at_ms: now_ms,
             expires_at_ms: None,
             agent: "claude".to_owned(),
-            account_scope: account_scope_hash("claude", identity_seed, sample.salt),
+            account_scope: provider_scope("claude", identity_seed, sample.salt),
             plan,
             via: None,
             source: ProbeSource::OauthApi,

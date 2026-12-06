@@ -88,7 +88,9 @@ pub(super) fn probe(
     live: impl FnOnce() -> LimitsReport,
 ) -> LimitsReport {
     let dir = namespace(root, options.scope_salt.as_deref());
-    let guarded = prepare(&dir).and_then(|()| lock(&dir.join(format!("{agent}.lock")), deadline));
+    let guarded = prepare(&root.join("limits-v2"))
+        .and_then(|()| prepare(&dir))
+        .and_then(|()| lock(&dir.join(format!("{agent}.lock")), deadline));
     let Ok((_lock, waited)) = guarded else {
         return crate::failed(
             agent,
@@ -104,7 +106,12 @@ pub(super) fn probe(
     let old = read(&path);
     if let Some(report) = &old {
         let age = now.saturating_sub(report.sampled_at_ms);
-        if waited || (!options.fresh && (0..=options.cache_ttl_ms).contains(&age)) {
+        let active_backoff = report
+            .diagnostics
+            .iter()
+            .any(|d| d.retry_after_ms.is_some_and(|until| until > now));
+        if active_backoff || waited || (!options.fresh && (0..=options.cache_ttl_ms).contains(&age))
+        {
             return report.projected_at(now);
         }
     }
@@ -145,45 +152,103 @@ impl HttpTransport for TimedTransport<'_> {
             self.transport.send(&req)
         };
         let Some(root) = self.dir else { return send() };
+        let gate = OriginGate::open(root, &request.url, self.deadline)?;
+        let now = self.now.unwrap_or_else(crate::current_unix_ms);
+        if let Some(until) = gate.retry_until(now)? {
+            return Ok(HttpResponse {
+                status: 429,
+                retry_after_seconds: Some(until.saturating_sub(now).unsigned_abs().div_ceil(1000)),
+                body: Vec::new(),
+            });
+        }
+        let resp = send()?;
+        let received = self.now.unwrap_or_else(crate::current_unix_ms);
+        if let Some(until) = resp.diagnostic("", received).retry_after_ms {
+            gate.defer(until)?;
+        }
+        Ok(resp)
+    }
+}
+
+// A relay can appear under several agent names. Share only the normalized result
+// across overlapping callers with the same base, credential and scope namespace.
+pub(super) fn gateway(
+    key: &str,
+    agent: &str,
+    sample: crate::Sample<'_>,
+    deadline: Deadline,
+    fetch: impl FnOnce() -> Result<crate::AccountQuota, crate::ProviderDiagnostic>,
+) -> Result<crate::AccountQuota, crate::ProviderDiagnostic> {
+    let Some(root) = sample.cache_dir else {
+        return fetch();
+    };
+    let dir = namespace(root, sample.salt);
+    let cache_error = || crate::ProviderDiagnostic::new(agent, DiagnosticCode::CacheError);
+    let path = dir.join(format!("gateway-{key}.json"));
+    let (_guard, waited) =
+        lock(&dir.join(format!("gateway-{key}.lock")), deadline).map_err(|e| {
+            if e.kind() == io::ErrorKind::TimedOut {
+                crate::ProviderDiagnostic::new(agent, DiagnosticCode::ProbeTimeout)
+            } else {
+                cache_error()
+            }
+        })?;
+    if (waited
+        || path
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|at| at >= sample.started))
+        && let Ok(bytes) = fs::read(&path)
+        && let Ok(result) = serde_json::from_slice(&bytes)
+    {
+        return result;
+    }
+    let result = fetch();
+    let bytes = serde_json::to_vec(&result).map_err(|_| cache_error())?;
+    atomic(&dir, &path, &bytes).map_err(|_| cache_error())?;
+    result
+}
+
+pub(super) struct OriginGate {
+    _guard: File,
+    dir: PathBuf,
+    retry: PathBuf,
+}
+impl OriginGate {
+    pub fn open(root: &Path, url: &str, deadline: Deadline) -> Result<Self, HttpError> {
         let dir = root.join("limits-v2").join("origins");
-        let origin = url::Url::parse(&request.url)
+        let origin = url::Url::parse(url)
             .map_err(|_| HttpError::InvalidUrl)?
             .origin()
             .ascii_serialization();
         let key =
             crate::account_scope_hash("origin", &origin, None).ok_or(HttpError::InvalidUrl)?;
-        let cache_error = |_: io::Error| HttpError::Cache;
-        prepare(&dir).map_err(cache_error)?;
-        let _guard = lock(&dir.join(format!("{key}.lock")), self.deadline).map_err(|e| {
+        prepare(&dir).map_err(|_| HttpError::Cache)?;
+        let (guard, _) = lock(&dir.join(format!("{key}.lock")), deadline).map_err(|e| {
             if e.kind() == io::ErrorKind::TimedOut {
                 HttpError::Timeout
             } else {
                 HttpError::Cache
             }
         })?;
-        let path = dir.join(format!("{key}.retry"));
-        let now = self.now.unwrap_or_else(crate::current_unix_ms);
-        match fs::read_to_string(&path) {
-            Ok(raw) => {
-                let until = raw.parse::<i64>().map_err(|_| HttpError::Cache)?;
-                if until > now {
-                    return Ok(HttpResponse {
-                        status: 429,
-                        retry_after_seconds: Some(
-                            until.saturating_sub(now).unsigned_abs().div_ceil(1000),
-                        ),
-                        body: vec![],
-                    });
-                }
+        let retry = dir.join(format!("{key}.retry"));
+        Ok(Self {
+            _guard: guard,
+            dir,
+            retry,
+        })
+    }
+    pub fn retry_until(&self, now: i64) -> Result<Option<i64>, HttpError> {
+        match fs::read_to_string(&self.retry) {
+            Ok(s) => {
+                Ok(Some(s.parse::<i64>().map_err(|_| HttpError::Cache)?)
+                    .filter(|until| *until > now))
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => return Err(HttpError::Cache),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(HttpError::Cache),
         }
-        let resp = send()?;
-        let received = self.now.unwrap_or_else(crate::current_unix_ms);
-        if let Some(until) = resp.diagnostic("", received).retry_after_ms {
-            atomic(&dir, &path, until.to_string().as_bytes()).map_err(cache_error)?;
-        }
-        Ok(resp)
+    }
+    fn defer(&self, until: i64) -> Result<(), HttpError> {
+        atomic(&self.dir, &self.retry, until.to_string().as_bytes()).map_err(|_| HttpError::Cache)
     }
 }

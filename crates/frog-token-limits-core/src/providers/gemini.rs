@@ -5,7 +5,7 @@ use crate::{
     http::{HttpError, HttpRequest, HttpTransport, decode_jwt_claims},
     model::{
         AccountQuota, DiagnosticCode, ProbeSource, ProviderDiagnostic, QuotaLane,
-        account_scope_hash, parse_timestamp_ms, remaining_fraction_to_used_bps,
+        parse_timestamp_ms, provider_scope, remaining_fraction_to_used_bps,
     },
 };
 
@@ -238,7 +238,7 @@ pub fn parse_retrieve_quota_response(
             observed_at_ms: now_ms,
             expires_at_ms: None,
             agent: "gemini".to_owned(),
-            account_scope: account_scope_hash("gemini", identity_seed, sample.salt),
+            account_scope: provider_scope("gemini", identity_seed, sample.salt),
             plan: plan_label.map(str::to_owned),
             via: None,
             source: ProbeSource::OauthApi,

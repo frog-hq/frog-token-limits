@@ -75,8 +75,12 @@ pub fn run_bounded(
             "executable unavailable or deadline elapsed",
         ));
     }
+    let resolved = binary.canonicalize()?;
+    if !is_executable(&resolved) {
+        return Err(io::Error::other("untrusted executable"));
+    }
     let private_dir = private_tempdir()?;
-    let mut command = Command::new(binary);
+    let mut command = Command::new(resolved);
     command
         .args(args)
         .env_clear()

@@ -9,6 +9,8 @@ fn sample() -> Sample<'static> {
     Sample {
         at_ms: NOW,
         salt: None,
+        cache_dir: None,
+        started: SystemTime::now(),
         live_clock: false,
     }
 }

@@ -8,17 +8,17 @@ use serde_json::Value;
 
 use crate::{
     ProbeEnv,
-    http::{HttpError, HttpRequest, HttpTransport, decode_jwt_claims},
+    http::{HttpRequest, HttpTransport, decode_jwt_claims},
     model::{
         AccountQuota, DiagnosticCode, ProbeSource, ProviderDiagnostic, QuotaAmount, QuotaLane,
-        account_scope_hash, dollars_to_micros, parse_timestamp_ms, percent_to_bps, slugify,
+        dollars_to_micros, parse_timestamp_ms, percent_to_bps, provider_scope, slugify,
     },
     providers::gateway::{GatewayTarget, is_official_provider_host, probe_gateway},
     subprocess::{find_in_path, run_bounded},
 };
 
 const DEFAULT_WHAM_BASE: &str = "https://chatgpt.com/backend-api";
-const EIGHT_DAYS_MS: i64 = 8 * 86_400_000;
+
 const TAIL_BYTES: u64 = 131_072;
 
 redacted_debug!(CodexAuth);
@@ -171,16 +171,7 @@ pub fn parse_codex_auth_json(
         .as_ref()
         .and_then(|c| c.get("exp"))
         .and_then(parse_timestamp_ms)
-    {
-        if exp_ms <= now_ms.saturating_add(60_000) {
-            return Err(ProviderDiagnostic {
-                agent: "codex".to_owned(),
-                code: DiagnosticCode::CredentialsExpired,
-                retry_after_ms: None,
-            });
-        }
-    } else if let Some(last_refresh_ms) = json.get("last_refresh").and_then(parse_timestamp_ms)
-        && now_ms.saturating_sub(last_refresh_ms) > EIGHT_DAYS_MS
+        && exp_ms <= now_ms
     {
         return Err(ProviderDiagnostic {
             agent: "codex".to_owned(),
@@ -200,6 +191,12 @@ pub fn parse_codex_auth_json(
     let auth_claim = claims
         .as_ref()
         .and_then(|c| c.get("https://api.openai.com/auth"));
+    let account_id = account_id.or_else(|| {
+        auth_claim
+            .and_then(|a| a.get("chatgpt_account_id"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    });
     let plan_hint = auth_claim
         .and_then(|a| a.get("chatgpt_plan_type"))
         .and_then(Value::as_str)
@@ -239,14 +236,7 @@ fn fetch_wham_usage(
             body: None,
             timeout: deadline.remaining(),
         })
-        .map_err(|err| ProviderDiagnostic {
-            agent: "codex".to_owned(),
-            code: match err {
-                HttpError::Timeout => DiagnosticCode::ProbeTimeout,
-                _ => DiagnosticCode::GatewayUnreachable,
-            },
-            retry_after_ms: None,
-        })?;
+        .map_err(|err| err.diagnostic("codex"))?;
 
     match resp.status {
         200 => parse_wham_usage_response(
@@ -390,7 +380,7 @@ pub fn parse_wham_usage_response(
             observed_at_ms: now_ms,
             expires_at_ms: None,
             agent: "codex".to_owned(),
-            account_scope: account_scope_hash("codex", identity, sample.salt),
+            account_scope: provider_scope("codex", identity, sample.salt),
             plan,
             via: None,
             source,
@@ -460,6 +450,23 @@ fn probe_app_server_rpc(
     sample: crate::Sample<'_>,
     deadline: crate::Deadline,
 ) -> Result<AccountQuota, ProviderDiagnostic> {
+    let _origin_guard = if let Some(root) = sample.cache_dir {
+        let gate = crate::cache::OriginGate::open(root, base, deadline)
+            .map_err(|e| e.diagnostic("codex"))?;
+        if let Some(until) = gate
+            .retry_until(sample.observed().at_ms)
+            .map_err(|e| e.diagnostic("codex"))?
+        {
+            return Err(ProviderDiagnostic {
+                agent: "codex".into(),
+                code: DiagnosticCode::RateLimited,
+                retry_after_ms: Some(until),
+            });
+        }
+        Some(gate)
+    } else {
+        None
+    };
     let rpc_input = concat!(
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"frog-token-limits","version":"0.2.0"}}}"#,
         "\n",
@@ -588,7 +595,7 @@ pub fn parse_app_server_stdout(stdout: &[u8], sample: crate::Sample<'_>) -> Opti
     if account.is_none() && credits.is_some() {
         account = Some(AccountQuota {
             agent: "codex".into(),
-            account_scope: account_scope_hash("codex", id, sample.salt),
+            account_scope: provider_scope("codex", id, sample.salt),
             plan: account_plan,
             via: None,
             observed_at_ms: sample.at_ms,
@@ -706,7 +713,7 @@ pub fn parse_codex_rate_limits_object(
             observed_at_ms: now_ms,
             expires_at_ms: None,
             agent: "codex".to_owned(),
-            account_scope: account_scope_hash("codex", identity, sample.salt),
+            account_scope: provider_scope("codex", identity, sample.salt),
             plan,
             via: None,
             source,

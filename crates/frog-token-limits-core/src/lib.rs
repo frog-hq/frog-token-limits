@@ -33,6 +33,8 @@ pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_millis(5_000);
 
 #[derive(Clone, Copy)]
 struct Sample<'a> {
+    cache_dir: Option<&'a Path>,
+    started: SystemTime,
     live_clock: bool,
     at_ms: i64,
     salt: Option<&'a [u8]>,
@@ -167,6 +169,8 @@ pub fn probe_with_options(
         deadline,
     };
     let sample = Sample {
+        cache_dir: options.cache_dir.as_deref(),
+        started: SystemTime::now(),
         live_clock: options.now_ms.is_none(),
         at_ms: now_ms,
         salt: options.scope_salt.as_deref(),
@@ -425,6 +429,8 @@ mod tests {
             Some("max"),
             Some("default_claude_max_20x"),
             Sample {
+                cache_dir: None,
+                started: SystemTime::now(),
                 live_clock: false,
                 at_ms: now_ms,
                 salt: None,
@@ -467,6 +473,8 @@ mod tests {
             None,
             ProbeSource::OauthApi,
             Sample {
+                cache_dir: None,
+                started: SystemTime::now(),
                 live_clock: false,
                 at_ms: before_reset,
                 salt: None,
@@ -504,6 +512,8 @@ mod tests {
             "claude",
             sub_body,
             Sample {
+                cache_dir: None,
+                started: SystemTime::now(),
                 live_clock: false,
                 at_ms: now_ms,
                 salt: None,
