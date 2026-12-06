@@ -1,33 +1,93 @@
 # frog-token-limits
 
-Read-only rate-limit, quota-window, reset-timer, and gateway capacity probe for AI coding agents.
-
-Companion to [`frog-hq/frog-token-usage`](https://github.com/frog-hq/frog-token-usage):
-- **`frog-token-usage`** audits historical local token consumption and equivalent API value.
-- **`frog-token-limits`** probes live quota windows, model-scoped carve-outs (such as Claude `Fable` / `weekly_scoped` and Codex `Spark`), reset countdowns, and gateway pools (`sub2api`, `LLM-Proxy`, `OpenRouter`, `DeepSeek`) for both human dashboards and automated multi-agent task routing.
-
-## Design Guarantees
-
-- **100% Read-Only**: Never refreshes, mutates, or overwrites agent credential files (`~/.claude/.credentials.json`, `~/.codex/auth.json`, `~/.gemini/oauth_creds.json`).
-- **Non-Interactive & Headless-Safe**: No browser cookie decryption, no hidden WebViews, no interactive TUI scraping, and no macOS Keychain UI prompts over SSH.
-- **Open-Closed Dynamic `QuotaLane` Schema**: New model-scoped limits (e.g. `Fable 5`, `Codex Spark`) flow through automatically without client schema updates.
-- **Privacy-Preserving Scope Hashing**: Account deduplication uses a 12-hex salted SHA-256 scope identifier (`accountScope`) so raw tokens, emails, and private gateway URLs are never exported.
-
-## CLI Usage
+Local quota observations for Claude Code, Codex, Antigravity, Gemini CLI and API gateways. The Rust library and standalone CLI report usage windows, reset times, credits and balances. Historical token accounting lives in [frog-token-usage](https://github.com/frog-hq/frog-token-usage).
 
 ```sh
-frog-token-limits                  # Human-readable table (uses 90s local cache)
-frog-token-limits --fresh          # Bypass cache and probe live
-frog-token-limits --json           # Structured JSON report
-frog-token-limits --pick-best      # Rank healthiest agent pool for automated dispatch
+frog-token-limits
+frog-token-limits --json
+frog-token-limits --agent codex --fresh --timeout-ms 3000 --json
 ```
 
-## Upstream Contract Watch
+The default budget is five seconds. The CLI accepts 0–30000 ms. Selected agents run concurrently under one monotonic deadline, including lock waits, HTTP requests, the Antigravity version check and Codex fallbacks. Unix subprocesses use private working directories, a cleared environment with explicit entries, bounded output and process-group cleanup. The probe stops waiting on pipes at the deadline. Library-supplied HTTP transports must honor the timeout passed to each call. OS scheduling and filesystem I/O can add latency.
 
-```sh
-cargo run -p xtask -- upstream-watch
+## Discovery and network access
+
+| Agent | Reads | Requests and credentials |
+|---|---|---|
+| `claude` | `$CLAUDE_CONFIG_DIR` or `~/.claude`, including `.credentials.json` and gateway `settings.json`. On macOS a missing credential file can trigger the Keychain lookup below. | Sends the OAuth bearer to `https://api.anthropic.com/api/oauth/usage?cedar_ember=1`. Uses its own user agent. For a gateway, pairs `ANTHROPIC_BASE_URL` with `ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_API_KEY` from the same environment or settings object. |
+| `codex` | `$CODEX_HOME` or `~/.codex`, including `auth.json` and `config.toml`. Can scan session directories and read the final 128 KiB of the newest JSONL, which may contain conversation text. Only timestamped token-count events contribute observations. | Sends the ChatGPT bearer and available account ID to `https://chatgpt.com/backend-api/wham/usage`. A top-level HTTPS `chatgpt_base_url` or an override in the selected `profiles.<profile>` sets the base for that call. Fallback uses the local Codex app-server account and rate-limit RPCs with the validated base, then the session log. Separately pairs `OPENAI_BASE_URL` with `OPENAI_API_KEY` for a configured gateway. |
+| `agy` | Locates `ANTIGRAVITY_CLI_PATH` or a trusted `agy` executable, checks version ≥1.1.11 and parses its JSON output. | Runs the installed CLI with `-p /usage`, update suppression and browser stubs. The installed program handles authentication and its own network requests. |
+| `gemini` | `~/.gemini/oauth_creds.json`, including expiry and the ID token's subject. | Sends the access bearer to `https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist` and `v1internal:retrieveUserQuota` on the same origin. The assist request includes CLI metadata. The quota request includes the returned project when available. |
+| `sub2api` | `SUB2API_BASE_URL` and `SUB2API_API_KEY`. The relay adapters also work with Claude and Codex gateway pairs. | Uses the key as a bearer on the configured base. Tries `/v1/usage?days=30&timezone=UTC` and, on a route miss or unrecognized JSON shape, the LLM-Proxy `/v1/quota-stats` adapter. |
+| `openrouter` | `OPENROUTER_API_KEY`, or Claude/Codex gateway pairs bound to OpenRouter when that variable is unset. | Bearer to `https://openrouter.ai/api/v1/key` for the standalone key. An explicitly configured gateway keeps its own base and port. |
+| `dsh` | `DEEPSEEK_API_KEY` or `DEEPSEEK_KEY`. | Bearer to `https://api.deepseek.com/user/balance`. Each reported currency gets a lane. |
+| `opencode` | `OPENCODE_API_KEY`. | Bearer to `https://opencode.ai/zen/go/v1/usage`. |
+
+Direct HTTP probes disable redirects. Gateway URLs require HTTPS except for HTTP loopback IPs or localhost. Cleartext loopback requests bypass environment proxies. Base URLs with embedded credentials, queries or fragments are rejected. Adapter suffixes preserve the configured deployment prefix and normalize a conventional trailing API version. Direct provider endpoints and installed CLI behavior can change independently of this library.
+
+On macOS the Claude fallback launches the system `/usr/bin/osascript` with a fixed JavaScript for Automation program. It disables Security.framework user interaction in that child before querying the generic-password service `Claude Code-credentials`. It reads the credential item through a captured pipe, reports interaction or authentication failures, and exits. The library makes no credential refresh or credential-file writes. Installed provider CLIs run as the current user and control their own state updates. Set `ProbeEnv::allow_cli_subprocess = false` to disable child execution, including the Keychain lookup. Unix executable resolution accepts absolute executable paths with root- or user-owned, non-group/world-writable paths and ancestors. Child execution is Unix-only.
+
+## Cache and identity
+
+The CLI writes beneath `$FROG_HOME/usage/limits-v2` or `~/.frog/usage/limits-v2`. It stores normalized agent reports, relay results for overlapping probes, lock files and per-origin retry deadlines. Reports can include provider-defined plan, group and model names and billing amounts. Cache files persist until removed. The 90-second TTL governs reuse. Writes use exclusively created temporary files and atomic replacement. Unix files are private and new cache directories use mode 0700. Browser stubs and child working directories are temporary. This repository has no cloud uploader or scheduled quota collector.
+
+`--fresh` bypasses the normal report TTL. Callers sharing the cache directory coalesce overlapping probes and observe provider backoff across processes, including filtered requests. HTTP 429 without Retry-After uses a 60-second delay. Retry-After accepts seconds or an HTTP date. With `ProbeOptions::cache_dir = None` the library operates without persistent coordination. A failed refresh can return prior accounts with their original observation times. A definitive absence clears the cached account list for that agent.
+
+For a stable provider account UUID, ChatGPT account ID or Google subject, `accountScope` is the first 16 digest bytes as 32 lowercase hex characters. The input is UTF-8 `frog-token-limits:scope:v1:<lowercase trimmed agent>:<trimmed identifier>`. With `ProbeOptions::scope_salt = Some(secret)`, the digest is HMAC-SHA256 keyed with those exact bytes. Without a secret it is SHA-256 with a public prefix. **Unkeyed scopes are linkable and guessable for known identifiers.** Reuse a caller-owned random secret only within the desired merge domain. Salt namespaces isolate cached accounts.
+
+For gateways that lack a stable account ID, the identifier is the canonical origin, a colon and the full lowercase SHA-256 hex digest of the trimmed key. Key rotation changes the scope. With no stable ID, including Antigravity and unattributed Codex log samples, `accountScope` is omitted. Keep such observations local to the originating machine and agent. A missing scope must never serve as a shared merge key.
+
+## JSON report, schema 2
+
+```json
+{
+  "schemaVersion": 2,
+  "sampledAtMs": 1800000000000,
+  "outcomes": [
+    {"agent":"codex","status":"ok","observedAtMs":1799999900000},
+    {"agent":"gemini","status":"failed"},
+    {"agent":"agy","status":"absent"}
+  ],
+  "accounts": [{
+    "agent":"codex",
+    "observedAtMs":1799999900000,
+    "source":"session_log_cache",
+    "lanes":[{
+      "id":"5h","observedAtMs":1799999900000,"source":"session_log_cache",
+      "windowSeconds":18000,"resetsAtMs":1799999990000,"alreadyReset":true
+    }]
+  }],
+  "diagnostics":[{"agent":"gemini","code":"rate_limited","retryAfterMs":1800000060000}]
+}
 ```
 
-## License
+All times ending in `Ms` are Unix epoch milliseconds. Optional fields are omitted. Integers below use their Rust range. Consumers should check the schema version and treat missing measurements as unknown. A portable example with live and elapsed lanes is available for consumer tests. [Wire fixture](fixtures/report-v2.json)
 
-Dual-licensed under `MIT OR Apache-2.0`.
+| Object | JSON field and type | Meaning |
+|---|---|---|
+| Report | `schemaVersion: u32`, `sampledAtMs: i64` | Format version and report assembly/projection time. Individual observations can be older. |
+| Report | `outcomes: Outcome[]`, `accounts: Account[]`, `diagnostics?: Diagnostic[]` | One outcome per selected known agent. Empty diagnostics are omitted. |
+| Outcome | `agent: string`, `status: "ok" / "failed" / "absent"`, `observedAtMs?: i64` | Ok means an account was read, including a dated fallback. Its timestamp is the newest observation read. Failed means a configured/installed probe could not supply a reading, or the budget/coordination failed. Absent means discovery found no local source. |
+| Account | `agent: string`, `accountScope?: string`, `plan?: string`, `via?: string` | Agent ID, optional merge scope, plan label and gateway label. |
+| Account | `source: Source`, `observedAtMs: i64`, `lanes: Lane[]` | Provenance, observation instant and independent quota pools. A credits-only observation may have zero lanes. |
+| Account | `expiresAtMs?: i64`, `resetCredits?: u32` | Subscription expiry and count of available reset grants. Expiry does not reset a window. |
+| Account | `bottleneckUsedBps?: u32`, `nextResetAtMs?: i64` | Largest measured usage across current lanes and earliest exhausted-lane reset, otherwise the future reset of a most-used lane when available. |
+| Lane | `id: string`, `scope?: string`, `source: Source`, `observedAtMs: i64` | Pool identifier, optional model/group label, measurement source and time. Generated IDs fit 32 ASCII identifier characters. Long or non-ASCII IDs receive a digest-based ID. |
+| Lane | `windowSeconds?: u64`, `resetInterval?: string`, `usedBps?: u32` | Known duration, reported reset cadence and used fraction in basis points (0–10000). Recognized monthly schedules use days in the UTC calendar month of observation. |
+| Lane | `resetsAtMs?: i64`, `alreadyReset?: bool`, `amount?: Amount` | Reported or provider-offset reset instant, elapsed-window marker and quantity. False is omitted. At or beyond a reset, projection sets the marker and removes usage and amount. |
+| Amount | `currency: string`, `usedMicros?: i64`, `limitMicros?: i64`, `remainingMicros?: i64` | Currency or provider unit, with integer millionths of that unit. |
+| Diagnostic | `agent: string`, `code: DiagnosticCode`, `retryAfterMs?: i64` | Affected agent, reason and absolute retry deadline. Diagnostics can accompany successful partial results. |
+
+`Source` is one of `oauth_api`, `cli_rpc`, `gateway_api`, `session_log_cache`. Antigravity CLI output uses `cli_rpc`. Diagnostic codes are `credentials_expired`, `keychain_locked`, `missing_profile_scope`, `rate_limited`, `gateway_unreachable`, `probe_timeout`, `unsupported_tier`, `parse_failed`, `access_denied`, `read_failed`, `invalid_value` and `cache_error`.
+
+### Migrating from v0.1.0
+
+Read outcomes before applying removals. Preserve a machine's last good observation on failure, inspect diagnostics on partial success, and order updates by account or lane observation time. Limit removal to an explicitly absent agent on the selected machine. Treat provider labels as external text when displaying or exporting. A consumer with its own lane-count or upload-size budget must handle that budget at export.
+
+Add `scope_salt` to explicit `ProbeOptions` literals or use `..Default::default()`. Change `AccountQuota::account_scope` to `Option<String>`, replace the 12-character scope validation, and handle schema 2 and its new fields. `LimitsReport::new` now takes outcomes before accounts. The v2 cache uses separate files. Obtain reports through `probe_with_options`, `probe_live`, `probe_cached_only` or `probe_cached_with_salt`. The dispatch type, ranking method, lane pace method and `--pick-best` flag were removed.
+
+## Upstream watch
+
+`cargo run --locked -p xtask -- upstream-watch` shallow-fetches the reviewed commits and current upstream HEADs. It compares the tree entries under the paths in `upstream/BASELINE.json`. Changes and Git failures exit nonzero. Identical watched paths succeed even when other parts of a repository have changed.
+
+Dual-licensed under MIT or Apache-2.0.
