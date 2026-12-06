@@ -153,6 +153,9 @@ fn probe_opencode_go(
             .map(|s| now_ms + s * 1_000)
             .or_else(|| w.get("resetsAt").and_then(parse_timestamp_ms));
         lanes.push(QuotaLane {
+                observed_at_ms: now_ms,
+                source: ProbeSource::GatewayApi,
+                reset_interval: None,
             id: id.to_owned(),
             scope: None,
             window_seconds: Some(sec),
@@ -170,6 +173,8 @@ fn probe_opencode_go(
         });
     }
     Ok(AccountQuota {
+            observed_at_ms: now_ms,
+            expires_at_ms: None,
         agent: "opencode".to_owned(),
         account_scope: account_scope_hash("opencode", api_key),
         plan: Some("Go".to_owned()),

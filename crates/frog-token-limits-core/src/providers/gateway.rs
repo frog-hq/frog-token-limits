@@ -189,6 +189,9 @@ pub fn parse_sub2api_response(
                 .or_else(|| item.get("resets_at"))
                 .and_then(parse_timestamp_ms);
             lanes.push(QuotaLane {
+                observed_at_ms: now_ms,
+                source: ProbeSource::GatewayApi,
+                reset_interval: None,
                 id: format!("sub2api:{}", slugify(window_label)),
                 scope: None,
                 window_seconds,
@@ -213,6 +216,9 @@ pub fn parse_sub2api_response(
             && l > 0.0
         {
             lanes.push(QuotaLane {
+                observed_at_ms: now_ms,
+                source: ProbeSource::GatewayApi,
+                reset_interval: None,
                 id: "sub2api:quota".to_owned(),
                 scope: None,
                 window_seconds: None,
@@ -247,6 +253,9 @@ pub fn parse_sub2api_response(
                 && l > 0.0
             {
                 lanes.push(QuotaLane {
+                observed_at_ms: now_ms,
+                source: ProbeSource::GatewayApi,
+                reset_interval: None,
                     id: format!("sub2api:{id}"),
                     scope: None,
                     window_seconds: Some(sec),
@@ -276,6 +285,9 @@ pub fn parse_sub2api_response(
             .unwrap_or("USD")
             .to_owned();
         lanes.push(QuotaLane {
+                observed_at_ms: now_ms,
+                source: ProbeSource::GatewayApi,
+                reset_interval: None,
             id: "sub2api:balance".to_owned(),
             scope: None,
             window_seconds: None,
@@ -305,6 +317,8 @@ pub fn parse_sub2api_response(
 
     Some(
         AccountQuota {
+            observed_at_ms: now_ms,
+            expires_at_ms: None,
             agent: agent.to_owned(),
             account_scope: account_scope_hash(agent, &format!("sub2api:{origin}:{token}")),
             plan,
@@ -343,6 +357,9 @@ pub fn parse_llm_proxy_response(
             return;
         };
         lanes.push(QuotaLane {
+                observed_at_ms: now_ms,
+                source: ProbeSource::GatewayApi,
+                reset_interval: None,
             id: format!("proxy:{}", slugify(name)),
             scope: Some(name.to_owned()),
             window_seconds: obj.get("window_seconds").and_then(Value::as_u64),
@@ -377,6 +394,8 @@ pub fn parse_llm_proxy_response(
 
     Some(
         AccountQuota {
+            observed_at_ms: now_ms,
+            expires_at_ms: None,
             agent: agent.to_owned(),
             account_scope: account_scope_hash(agent, &format!("llm-proxy:{origin}:{token}")),
             plan: None,
@@ -450,6 +469,9 @@ fn probe_openrouter(
         });
     };
     let lane = QuotaLane {
+                observed_at_ms: now_ms,
+                source: ProbeSource::GatewayApi,
+                reset_interval: None,
         id: "openrouter:limit".to_owned(),
         scope: None,
         window_seconds: None,
@@ -464,6 +486,8 @@ fn probe_openrouter(
         }),
     };
     Ok(AccountQuota {
+            observed_at_ms: now_ms,
+            expires_at_ms: None,
         agent: target.agent.clone(),
         account_scope: account_scope_hash(&target.agent, &format!("openrouter:{}", target.token)),
         plan: None,
@@ -541,6 +565,8 @@ fn probe_deepseek_balance(
         .unwrap_or("CNY")
         .to_owned();
     Ok(AccountQuota {
+            observed_at_ms: now_ms,
+            expires_at_ms: None,
         agent: target.agent.clone(),
         account_scope: account_scope_hash(&target.agent, &format!("deepseek:{}", target.token)),
         plan: None,
@@ -550,6 +576,9 @@ fn probe_deepseek_balance(
         next_reset_at_ms: None,
         reset_credits: None,
         lanes: vec![QuotaLane {
+                observed_at_ms: now_ms,
+                source: ProbeSource::GatewayApi,
+                reset_interval: None,
             id: "balance".to_owned(),
             scope: None,
             window_seconds: None,

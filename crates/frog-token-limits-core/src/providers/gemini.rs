@@ -222,6 +222,9 @@ pub fn parse_retrieve_quota_response(
     for tier in ["Pro", "Flash", "Flash Lite"] {
         if let Some(&(used_bps, resets_at_ms)) = tier_best.get(tier) {
             lanes.push(QuotaLane {
+                observed_at_ms: now_ms,
+                source: ProbeSource::OauthApi,
+                reset_interval: None,
                 id: format!("gemini:{}", tier.to_ascii_lowercase().replace(' ', "-")),
                 scope: Some(tier.to_owned()),
                 window_seconds: Some(86_400),
@@ -239,6 +242,8 @@ pub fn parse_retrieve_quota_response(
 
     Some(
         AccountQuota {
+            observed_at_ms: now_ms,
+            expires_at_ms: None,
             agent: "gemini".to_owned(),
             account_scope: account_scope_hash("gemini", identity_seed),
             plan: plan_label.map(str::to_owned),

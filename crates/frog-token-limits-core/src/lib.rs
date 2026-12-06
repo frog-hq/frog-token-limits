@@ -15,7 +15,7 @@ use std::{
 pub use cache::DEFAULT_CACHE_TTL_MS;
 pub use http::{HttpError, HttpRequest, HttpResponse, HttpTransport, UreqTransport};
 pub use model::{
-    AccountQuota, DiagnosticCode, DispatchCandidate, LimitsReport, MAX_BPS, ProbeSource,
+    AccountQuota, DiagnosticCode, AgentOutcome, ProbeStatus, LimitsReport, MAX_BPS, ProbeSource,
     ProviderDiagnostic, QuotaAmount, QuotaLane, SCHEMA_VERSION, account_scope_hash,
 };
 
@@ -63,6 +63,7 @@ impl ProbeEnv {
 pub struct ProbeOptions {
     pub agent_filter: Option<String>,
     pub fresh: bool,
+    pub scope_salt: Option<Vec<u8>>,
     pub cache_dir: Option<PathBuf>,
     pub cache_ttl_ms: i64,
     pub timeout: Duration,
@@ -74,6 +75,7 @@ impl Default for ProbeOptions {
         Self {
             agent_filter: None,
             fresh: false,
+            scope_salt: None,
             cache_dir: None,
             cache_ttl_ms: DEFAULT_CACHE_TTL_MS,
             timeout: DEFAULT_PROBE_TIMEOUT,
@@ -173,6 +175,7 @@ pub fn probe_live(
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -222,7 +225,7 @@ mod tests {
             now_ms,
         );
         assert!(parsed.is_some());
-        let Some(acc) = parsed else { return };
+        let acc = parsed.expect("Claude usage fixture");
         assert_eq!(acc.plan.as_deref(), Some("Max 20x"));
         assert_eq!(acc.reset_credits, Some(2));
         assert_eq!(acc.bottleneck_used_bps, Some(9_150));
@@ -252,15 +255,13 @@ mod tests {
             ]
         }"#;
         let before_reset = 1_796_580_000_000_i64;
-        let Some(acc) = providers::codex::parse_wham_usage_response(
+        let acc = providers::codex::parse_wham_usage_response(
             body,
             "fallback",
             None,
             ProbeSource::OauthApi,
             before_reset,
-        ) else {
-            return;
-        };
+        ).expect("valid success fixture");
         assert_eq!(acc.bottleneck_used_bps, Some(10_000));
         assert_eq!(acc.next_reset_at_ms, Some(1_796_582_400_000));
         assert!(
@@ -269,16 +270,16 @@ mod tests {
                 .any(|l| l.scope.as_deref() == Some("Codex Spark") && l.used_bps == Some(2_800))
         );
 
-        // After primary 5h window reset timestamp passes offline, 100% flips to already_reset=true / 0%
         let after_primary_reset = 1_796_583_000_000_i64;
-        let report = LimitsReport::new(before_reset, vec![acc], Vec::new());
+        let report = LimitsReport::new(before_reset, vec![], vec![acc], Vec::new());
         let projected = report.projected_at(after_primary_reset);
         assert_eq!(projected.accounts[0].bottleneck_used_bps, Some(6_120));
         assert!(projected.accounts[0].lanes[0].already_reset);
+        assert_eq!(projected.accounts[0].lanes[0].used_bps, None);
     }
 
     #[test]
-    fn sub2api_and_antigravity_parse_and_rank_for_agent_dispatch() {
+    fn sub2api_and_antigravity_parse_independent_windows() {
         let now_ms = model::parse_timestamp_str_ms("2026-12-06T18:00:00Z").unwrap_or(0);
         let sub_body = br#"{
             "mode": "quota_limited",
@@ -288,15 +289,13 @@ mod tests {
                 { "window": "5h", "limit": 20, "used": 5, "remaining": 15, "reset_at": "2026-12-06T21:30:00Z" }
             ]
         }"#;
-        let Some(sub_acc) = providers::gateway::parse_sub2api_response(
+        let sub_acc = providers::gateway::parse_sub2api_response(
             "claude",
             "https://sub2api.example.com",
             "sk-group-1",
             sub_body,
             now_ms,
-        ) else {
-            return;
-        };
+        ).expect("valid success fixture");
         assert_eq!(sub_acc.via.as_deref(), Some("sub2api"));
         assert_eq!(sub_acc.bottleneck_used_bps, Some(2_500));
 
@@ -322,19 +321,9 @@ mod tests {
                 }
             }
         }"#;
-        let Some(agy_acc) =
-            providers::antigravity::parse_cli_usage_report(agy_body, "host1", now_ms)
-        else {
-            return;
-        };
+        let agy_acc = providers::antigravity::parse_cli_usage_report(agy_body, "host1", now_ms).expect("valid success fixture");
         assert_eq!(agy_acc.bottleneck_used_bps, Some(9_500));
         assert_eq!(model::parse_timestamp_str_ms("1970-01-01T00:00:00Z"), None);
 
-        let report = LimitsReport::new(now_ms, vec![sub_acc, agy_acc], Vec::new());
-        let candidates = report.dispatch_candidates(now_ms);
-        assert_eq!(candidates.len(), 2);
-        // Healthiest pool (`claude` via sub2api at 25% used = 75% remaining) ranks first for Agent dispatch!
-        assert_eq!(candidates[0].agent, "claude");
-        assert_eq!(candidates[0].remaining_bps, 7_500);
     }
 }

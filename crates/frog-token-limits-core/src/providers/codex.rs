@@ -365,6 +365,9 @@ pub fn parse_wham_usage_response(
             && b > 0.0
         {
             lanes.push(QuotaLane {
+                observed_at_ms: now_ms,
+                source: ProbeSource::OauthApi,
+                reset_interval: None,
                 id: "credits".to_owned(),
                 scope: Some("Credits".to_owned()),
                 window_seconds: None,
@@ -387,6 +390,8 @@ pub fn parse_wham_usage_response(
 
     Some(
         AccountQuota {
+            observed_at_ms: now_ms,
+            expires_at_ms: None,
             agent: "codex".to_owned(),
             account_scope: account_scope_hash("codex", identity),
             plan,
@@ -435,6 +440,9 @@ fn decode_wham_window(
         fallback_id.to_owned()
     };
     Some(QuotaLane {
+                observed_at_ms: now_ms,
+                source: ProbeSource::OauthApi,
+                reset_interval: None,
         id,
         scope: scope.map(str::to_owned),
         window_seconds,
@@ -584,6 +592,8 @@ pub fn parse_codex_rate_limits_object(
 
     Some(
         AccountQuota {
+            observed_at_ms: now_ms,
+            expires_at_ms: None,
             agent: "codex".to_owned(),
             account_scope: account_scope_hash("codex", identity),
             plan,

@@ -398,6 +398,9 @@ pub fn parse_oauth_usage_response(
                 continue;
             }
             lanes.push(QuotaLane {
+                observed_at_ms: now_ms,
+                source: ProbeSource::OauthApi,
+                reset_interval: None,
                 id: format!("scoped:{slug}"),
                 scope: Some(display_name.to_owned()),
                 window_seconds: Some(SEVEN_DAY_SECONDS),
@@ -463,6 +466,9 @@ pub fn parse_oauth_usage_response(
             let u_usd = u_cents / 100.0;
             let l_usd = l_cents / 100.0;
             lanes.push(QuotaLane {
+                observed_at_ms: now_ms,
+                source: ProbeSource::OauthApi,
+                reset_interval: None,
                 id: "extra_usage".to_owned(),
                 scope: Some("Extra".to_owned()),
                 window_seconds: Some(30 * 86_400),
@@ -487,6 +493,8 @@ pub fn parse_oauth_usage_response(
     let plan = infer_claude_plan(subscription_type, rate_limit_tier);
     Some(
         AccountQuota {
+            observed_at_ms: now_ms,
+            expires_at_ms: None,
             agent: "claude".to_owned(),
             account_scope: account_scope_hash("claude", identity_seed),
             plan,
@@ -512,6 +520,9 @@ fn decode_flat_window(
     let used_bps = percent_to_bps(utilization)?;
     let resets_at_ms = obj.get("resets_at").and_then(parse_timestamp_ms);
     Some(QuotaLane {
+                observed_at_ms: now_ms,
+                source: ProbeSource::OauthApi,
+                reset_interval: None,
         id: id.to_owned(),
         scope: scope.map(str::to_owned),
         window_seconds: Some(window_seconds),

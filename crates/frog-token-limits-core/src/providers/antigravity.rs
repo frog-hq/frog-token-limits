@@ -244,6 +244,9 @@ pub fn parse_cli_usage_report(
                 .or_else(|| bucket.get("resetTime"))
                 .and_then(parse_timestamp_ms);
             lanes.push(QuotaLane {
+                observed_at_ms: now_ms,
+                source: ProbeSource::CliRpc,
+                reset_interval: None,
                 id: format!("agy:{}:{}", slugify(&short_group), slugify(bucket_id)),
                 scope: Some(short_group.clone()),
                 window_seconds,
@@ -261,6 +264,8 @@ pub fn parse_cli_usage_report(
 
     Some(
         AccountQuota {
+            observed_at_ms: now_ms,
+            expires_at_ms: None,
             agent: "agy".to_owned(),
             account_scope: account_scope_hash("agy", identity_seed),
             plan: None,

@@ -6,13 +6,12 @@ use frog_token_limits_core::{
 };
 
 const USAGE: &str =
-    "Usage: frog-token-limits [--agent <id>] [--fresh] [--pick-best] [--timeout-ms <n>] [--json]";
+    "Usage: frog-token-limits [--agent <id>] [--fresh] [--timeout-ms <n>] [--json]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut agent_filter: Option<String> = None;
     let mut fresh = false;
-    let mut pick_best = false;
     let mut json_out = false;
     let mut timeout = DEFAULT_PROBE_TIMEOUT;
 
@@ -24,7 +23,6 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             "--fresh" => fresh = true,
-            "--pick-best" => pick_best = true,
             "--json" => json_out = true,
             "--agent" => {
                 idx += 1;
@@ -40,7 +38,7 @@ fn main() -> ExitCode {
                     eprintln!("{USAGE}");
                     return ExitCode::from(2);
                 };
-                timeout = Duration::from_millis(ms.clamp(200, 30_000));
+                timeout = Duration::from_millis(ms.min(30_000));
             }
             _ => {
                 eprintln!("{USAGE}");
@@ -62,30 +60,10 @@ fn main() -> ExitCode {
             cache_dir: Some(cache_dir),
             cache_ttl_ms: DEFAULT_CACHE_TTL_MS,
             timeout,
-            now_ms: Some(now_ms),
+            now_ms: None,
+            scope_salt: None,
         },
     );
-
-    if pick_best {
-        let candidates = report.dispatch_candidates(now_ms);
-        if json_out {
-            let Ok(text) = serde_json::to_string_pretty(&candidates) else {
-                return ExitCode::FAILURE;
-            };
-            println!("{text}");
-        } else if let Some(best) = candidates.first() {
-            println!(
-                "{}\tremaining={:.1}%\texhausted={}",
-                best.agent,
-                f64::from(best.remaining_bps) / 100.0,
-                best.exhausted
-            );
-        } else {
-            eprintln!("No quota pools detected.");
-            return ExitCode::from(1);
-        }
-        return ExitCode::SUCCESS;
-    }
 
     if json_out {
         let Ok(text) = serde_json::to_string_pretty(&report) else {
@@ -128,10 +106,12 @@ fn print_human_report(report: &LimitsReport, now_ms: i64) {
         };
         let plan = acc.plan.as_deref().unwrap_or("—");
         for (i, lane) in acc.lanes.iter().enumerate() {
+            let agent_name = terminal_safe(&agent_name);
+            let plan = terminal_safe(plan);
             let left_agent = if i == 0 { agent_name.as_str() } else { "" };
-            let left_plan = if i == 0 { plan } else { "" };
-            let win = format_lane_label(lane);
-            let used = format_lane_used(lane);
+            let left_plan = if i == 0 { plan.as_str() } else { "" };
+            let win = terminal_safe(&format_lane_label(lane));
+            let used = terminal_safe(&format_lane_used(lane));
             let resets = format_lane_reset(lane, now_ms);
             println!("{left_agent:<16} {left_plan:<10} {win:<20} {used:>8}   {resets}");
         }
@@ -166,7 +146,7 @@ fn format_lane_label(lane: &QuotaLane) -> String {
 
 fn format_lane_used(lane: &QuotaLane) -> String {
     if lane.already_reset {
-        return "0%".to_owned();
+        return "—".to_owned();
     }
     if let Some(bps) = lane.used_bps {
         return format!("{}.{}%", bps / 100, (bps % 100) / 10);
@@ -182,14 +162,14 @@ fn format_lane_used(lane: &QuotaLane) -> String {
 
 fn format_lane_reset(lane: &QuotaLane, now_ms: i64) -> String {
     if lane.already_reset {
-        return "Reset".to_owned();
+        return "Reset since observed".to_owned();
     }
     let Some(reset_ms) = lane.resets_at_ms else {
         return "—".to_owned();
     };
     let rem_ms = reset_ms.saturating_sub(now_ms);
     if rem_ms <= 0 {
-        return "Reset".to_owned();
+        return "Reset since observed".to_owned();
     }
     let mins = (rem_ms + 59_999) / 60_000;
     if mins < 60 {
@@ -201,4 +181,8 @@ fn format_lane_reset(lane: &QuotaLane, now_ms: i64) -> String {
         let days = (mins + 1_439) / 1_440;
         format!("in {days} d")
     }
+}
+
+fn terminal_safe(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control() && !matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')).collect()
 }
