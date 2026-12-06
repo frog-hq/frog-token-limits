@@ -5,8 +5,7 @@ use frog_token_limits_core::{
     UreqTransport, current_unix_ms, probe_with_options,
 };
 
-const USAGE: &str =
-    "Usage: frog-token-limits [--agent <id>] [--fresh] [--timeout-ms <n>] [--json]";
+const USAGE: &str = "Usage: frog-token-limits [--agent <id>] [--fresh] [--timeout-ms <n>] [--json]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();

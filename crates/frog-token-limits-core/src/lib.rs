@@ -1,8 +1,18 @@
+macro_rules! redacted_debug {
+    ($t:ty) => {
+        impl std::fmt::Debug for $t {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(concat!(stringify!($t), " { <redacted> }"))
+            }
+        }
+    };
+}
 pub mod cache;
 pub mod http;
 pub mod model;
-pub mod providers;
-pub mod subprocess;
+mod providers;
+pub use providers::KNOWN_AGENTS;
+mod subprocess;
 
 use std::{
     collections::BTreeMap,
@@ -15,13 +25,28 @@ use std::{
 pub use cache::DEFAULT_CACHE_TTL_MS;
 pub use http::{HttpError, HttpRequest, HttpResponse, HttpTransport, UreqTransport};
 pub use model::{
-    AccountQuota, DiagnosticCode, AgentOutcome, ProbeStatus, LimitsReport, MAX_BPS, ProbeSource,
+    AccountQuota, AgentOutcome, DiagnosticCode, LimitsReport, MAX_BPS, ProbeSource, ProbeStatus,
     ProviderDiagnostic, QuotaAmount, QuotaLane, SCHEMA_VERSION, account_scope_hash,
 };
 
 pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_millis(5_000);
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Copy)]
+struct Sample<'a> {
+    at_ms: i64,
+    salt: Option<&'a [u8]>,
+}
+
+#[derive(Clone, Copy)]
+struct Deadline(std::time::Instant);
+impl Deadline {
+    fn remaining(self) -> Duration {
+        self.0.saturating_duration_since(std::time::Instant::now())
+    }
+}
+
+redacted_debug!(ProbeEnv);
+#[derive(Clone)]
 pub struct ProbeEnv {
     pub home_dir: PathBuf,
     pub vars: BTreeMap<String, OsString>,
@@ -32,9 +57,27 @@ impl ProbeEnv {
     #[must_use]
     pub fn from_process() -> Self {
         let mut vars = BTreeMap::new();
-        for (k, v) in std::env::vars_os() {
-            if let Ok(key) = k.into_string() {
-                vars.insert(key, v);
+        for key in [
+            "HOME",
+            "USERPROFILE",
+            "PATH",
+            "CLAUDE_CONFIG_DIR",
+            "CODEX_HOME",
+            "ANTIGRAVITY_CLI_PATH",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "OPENAI_BASE_URL",
+            "OPENAI_API_KEY",
+            "SUB2API_BASE_URL",
+            "SUB2API_API_KEY",
+            "DEEPSEEK_API_KEY",
+            "DEEPSEEK_KEY",
+            "OPENROUTER_API_KEY",
+            "OPENCODE_API_KEY",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                vars.insert(key.to_owned(), value);
             }
         }
         let home_dir = vars
@@ -59,7 +102,8 @@ impl ProbeEnv {
     }
 }
 
-#[derive(Debug, Clone)]
+redacted_debug!(ProbeOptions);
+#[derive(Clone)]
 pub struct ProbeOptions {
     pub agent_filter: Option<String>,
     pub fresh: bool,
@@ -101,34 +145,207 @@ pub fn probe_with_options(
 ) -> LimitsReport {
     let now_ms = options.now_ms.unwrap_or_else(current_unix_ms);
 
-    if !options.fresh
-        && options.agent_filter.is_none()
-        && let Some(cache_dir) = options.cache_dir.as_deref()
-        && let Some(cached) = cache::read_fresh(cache_dir, now_ms, options.cache_ttl_ms)
-    {
-        return cached;
-    }
-
-    let report = probe_live(
-        env,
+    let start = std::time::Instant::now();
+    let deadline = Deadline(start.checked_add(options.timeout).unwrap_or(start));
+    let transport = cache::TimedTransport {
         transport,
-        options.agent_filter.as_deref(),
-        now_ms,
-        options.timeout,
-    );
+        dir: options.cache_dir.as_deref(),
+        now: options.now_ms,
+        deadline,
+    };
+    let sample = Sample {
+        at_ms: now_ms,
+        salt: options.scope_salt.as_deref(),
+    };
+    let reports = thread::scope(|scope| {
+        let handles: Vec<_> = KNOWN_AGENTS
+            .into_iter()
+            .filter(|id| {
+                options
+                    .agent_filter
+                    .as_deref()
+                    .is_none_or(|f| f.eq_ignore_ascii_case(id))
+            })
+            .map(|agent| {
+                let transport = &transport;
+                (
+                    agent,
+                    scope.spawn(move || {
+                        let live =
+                            || probe_agent(agent, env, transport, sample, deadline, options.now_ms);
+                        if let Some(dir) = &options.cache_dir {
+                            cache::probe(dir, agent, options, now_ms, deadline, live)
+                        } else {
+                            live()
+                        }
+                    }),
+                )
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|(agent, h)| {
+                h.join()
+                    .unwrap_or_else(|_| failed(agent, now_ms, DiagnosticCode::ReadFailed))
+            })
+            .collect()
+    });
+    combine(reports, options.now_ms.unwrap_or_else(current_unix_ms))
+}
 
-    if options.agent_filter.is_none()
-        && let Some(cache_dir) = options.cache_dir.as_deref()
-    {
-        let _ = cache::write_atomic(cache_dir, &report);
+fn combine(reports: Vec<LimitsReport>, now: i64) -> LimitsReport {
+    let mut outcomes = Vec::new();
+    let mut accounts = Vec::new();
+    let mut diagnostics = Vec::new();
+    for report in reports {
+        outcomes.extend(report.outcomes);
+        accounts.extend(report.accounts);
+        diagnostics.extend(report.diagnostics);
     }
-
-    report
+    LimitsReport::new(now, outcomes, accounts, diagnostics)
+}
+fn failed(agent: &str, now: i64, code: DiagnosticCode) -> LimitsReport {
+    LimitsReport::new(
+        now,
+        vec![AgentOutcome {
+            agent: agent.into(),
+            status: ProbeStatus::Failed,
+            observed_at_ms: None,
+        }],
+        vec![],
+        vec![ProviderDiagnostic::new(agent, code)],
+    )
+}
+fn probe_agent(
+    agent: &str,
+    env: &ProbeEnv,
+    transport: &dyn HttpTransport,
+    sample: Sample<'_>,
+    deadline: Deadline,
+    fixed_now: Option<i64>,
+) -> LimitsReport {
+    if deadline.remaining().is_zero() {
+        return failed(agent, sample.at_ms, DiagnosticCode::ProbeTimeout);
+    }
+    let (mut accounts, mut diagnostics) = match agent {
+        "claude" => providers::claude::probe(env, transport, sample, deadline),
+        "codex" => providers::codex::probe(env, transport, sample, deadline),
+        "gemini" => providers::gemini::probe(env, transport, sample, deadline),
+        "agy" => providers::antigravity::probe(env, sample.at_ms, deadline),
+        _ => providers::standalone(agent, env, transport, sample, deadline),
+    };
+    let now = fixed_now.unwrap_or_else(current_unix_ms);
+    for account in &mut accounts {
+        if account.source != ProbeSource::SessionLogCache {
+            account.observed_at_ms = now;
+            for lane in &mut account.lanes {
+                lane.observed_at_ms = now;
+            }
+        }
+        if account.lanes.iter().any(|lane| {
+            !lane.already_reset
+                && lane.used_bps.is_none()
+                && lane.amount.as_ref().is_none_or(|a| {
+                    a.used_micros.is_none()
+                        && a.limit_micros.is_none()
+                        && a.remaining_micros.is_none()
+                })
+        }) {
+            diagnostics.push(ProviderDiagnostic::new(agent, DiagnosticCode::InvalidValue));
+        }
+    }
+    let observed_at_ms = accounts.iter().map(|a| a.observed_at_ms).max();
+    let status = if observed_at_ms.is_some() {
+        ProbeStatus::Ok
+    } else {
+        if diagnostics.is_empty() && (deadline.remaining().is_zero() || present(agent, env)) {
+            diagnostics.push(ProviderDiagnostic::new(
+                agent,
+                if deadline.remaining().is_zero() {
+                    DiagnosticCode::ProbeTimeout
+                } else {
+                    DiagnosticCode::ReadFailed
+                },
+            ));
+        }
+        if diagnostics.is_empty() {
+            ProbeStatus::Absent
+        } else {
+            ProbeStatus::Failed
+        }
+    };
+    LimitsReport::new(
+        now,
+        vec![AgentOutcome {
+            agent: agent.into(),
+            status,
+            observed_at_ms,
+        }],
+        accounts,
+        diagnostics,
+    )
+}
+fn present(agent: &str, env: &ProbeEnv) -> bool {
+    let (binary, dir, keys): (&str, &str, &[&str]) = match agent {
+        "claude" => (
+            "claude",
+            ".claude",
+            &[
+                "CLAUDE_CONFIG_DIR",
+                "ANTHROPIC_BASE_URL",
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_AUTH_TOKEN",
+            ],
+        ),
+        "codex" => (
+            "codex",
+            ".codex",
+            &["CODEX_HOME", "OPENAI_BASE_URL", "OPENAI_API_KEY"],
+        ),
+        "agy" => ("agy", ".gemini/antigravity", &["ANTIGRAVITY_CLI_PATH"]),
+        "gemini" => ("gemini", ".gemini", &[]),
+        _ => return false,
+    };
+    keys.iter().any(|k| env.vars.contains_key(*k))
+        || env.home_dir.join(dir).try_exists().unwrap_or(true)
+        || subprocess::find_in_path(binary, env.path_os()).is_some()
+}
+fn read_optional(path: &Path, agent: &str) -> Result<Option<String>, ProviderDiagnostic> {
+    use std::io::{self, Read as _};
+    let fail = || ProviderDiagnostic::new(agent, DiagnosticCode::ReadFailed);
+    let mut options = std::fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed());
+    }
+    let file = match options.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(fail()),
+    };
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return Err(fail());
+    }
+    let mut raw = String::new();
+    file.take(4 * 1024 * 1024 + 1)
+        .read_to_string(&mut raw)
+        .map_err(|_| fail())?;
+    if raw.len() > 4 * 1024 * 1024 {
+        return Err(fail());
+    }
+    Ok(Some(raw))
 }
 
 #[must_use]
 pub fn probe_cached_only(cache_dir: &Path, now_ms: i64) -> Option<LimitsReport> {
-    cache::read_any(cache_dir).map(|r| r.projected_at(now_ms))
+    cache::cached_only(cache_dir, now_ms, None)
+}
+
+#[must_use]
+pub fn probe_cached_with_salt(cache_dir: &Path, now_ms: i64, salt: &[u8]) -> Option<LimitsReport> {
+    cache::cached_only(cache_dir, now_ms, Some(salt))
 }
 
 #[must_use]
@@ -139,39 +356,16 @@ pub fn probe_live(
     now_ms: i64,
     timeout: Duration,
 ) -> LimitsReport {
-    let want = |id: &str| agent_filter.is_none_or(|f| f.eq_ignore_ascii_case(id));
-
-    let mut all_accounts = Vec::new();
-    let mut all_diags = Vec::new();
-
-    thread::scope(|s| {
-        let mut handles = Vec::new();
-
-        if want("claude") {
-            handles.push(s.spawn(|| providers::claude::probe(env, transport, now_ms, timeout)));
-        }
-        if want("codex") {
-            handles.push(s.spawn(|| providers::codex::probe(env, transport, now_ms, timeout)));
-        }
-        if want("agy") {
-            handles.push(s.spawn(|| providers::antigravity::probe(env, now_ms, timeout)));
-        }
-        if want("gemini") {
-            handles.push(s.spawn(|| providers::gemini::probe(env, transport, now_ms, timeout)));
-        }
-        handles.push(s.spawn(|| {
-            providers::probe_optional_gateways(env, agent_filter, transport, now_ms, timeout)
-        }));
-
-        for handle in handles {
-            if let Ok((accs, diags)) = handle.join() {
-                all_accounts.extend(accs);
-                all_diags.extend(diags);
-            }
-        }
-    });
-
-    LimitsReport::new(now_ms, all_accounts, all_diags)
+    probe_with_options(
+        env,
+        transport,
+        &ProbeOptions {
+            agent_filter: agent_filter.map(str::to_owned),
+            now_ms: Some(now_ms),
+            timeout,
+            ..ProbeOptions::default()
+        },
+    )
 }
 
 #[cfg(test)]
@@ -222,7 +416,10 @@ mod tests {
             "org_abc_123",
             Some("max"),
             Some("default_claude_max_20x"),
-            now_ms,
+            Sample {
+                at_ms: now_ms,
+                salt: None,
+            },
         );
         assert!(parsed.is_some());
         let acc = parsed.expect("Claude usage fixture");
@@ -260,8 +457,12 @@ mod tests {
             "fallback",
             None,
             ProbeSource::OauthApi,
-            before_reset,
-        ).expect("valid success fixture");
+            Sample {
+                at_ms: before_reset,
+                salt: None,
+            },
+        )
+        .expect("valid success fixture");
         assert_eq!(acc.bottleneck_used_bps, Some(10_000));
         assert_eq!(acc.next_reset_at_ms, Some(1_796_582_400_000));
         assert!(
@@ -291,11 +492,13 @@ mod tests {
         }"#;
         let sub_acc = providers::gateway::parse_sub2api_response(
             "claude",
-            "https://sub2api.example.com",
-            "sk-group-1",
             sub_body,
-            now_ms,
-        ).expect("valid success fixture");
+            Sample {
+                at_ms: now_ms,
+                salt: None,
+            },
+        )
+        .expect("valid success fixture");
         assert_eq!(sub_acc.via.as_deref(), Some("sub2api"));
         assert_eq!(sub_acc.bottleneck_used_bps, Some(2_500));
 
@@ -321,9 +524,9 @@ mod tests {
                 }
             }
         }"#;
-        let agy_acc = providers::antigravity::parse_cli_usage_report(agy_body, "host1", now_ms).expect("valid success fixture");
+        let agy_acc = providers::antigravity::parse_cli_usage_report(agy_body, now_ms)
+            .expect("valid success fixture");
         assert_eq!(agy_acc.bottleneck_used_bps, Some(9_500));
         assert_eq!(model::parse_timestamp_str_ms("1970-01-01T00:00:00Z"), None);
-
     }
 }
