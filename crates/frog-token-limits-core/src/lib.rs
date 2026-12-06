@@ -541,3 +541,6 @@ mod tests {
         assert_eq!(model::parse_timestamp_str_ms("1970-01-01T00:00:00Z"), None);
     }
 }
+
+#[cfg(test)]
+mod contract_tests;
