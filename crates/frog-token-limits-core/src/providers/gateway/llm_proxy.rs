@@ -1,5 +1,5 @@
 use super::{AccountQuota, Adapter, ProbeSource, QuotaLane, Value};
-use crate::model::{parse_timestamp_ms, percent_to_bps, slugify};
+use crate::model::slugify;
 pub(super) const ADAPTER: Adapter = Adapter {
     host: None,
     endpoint: "/v1/quota-stats",
@@ -15,24 +15,27 @@ fn parse(agent: &str, json: &Value, sample: crate::Sample<'_>) -> Option<Account
         let Some(obj) = entry.as_object() else {
             return;
         };
-        let used_pct = obj.get("used_percent").and_then(Value::as_f64).or_else(|| {
-            obj.get("remaining_percent")
-                .and_then(Value::as_f64)
-                .map(|rem| 100.0 - rem)
-        });
-        let used_bps = used_pct.and_then(percent_to_bps);
+        let used_pct = obj
+            .get("used_percent")
+            .and_then(|v| sample.number(v))
+            .or_else(|| {
+                obj.get("remaining_percent")
+                    .and_then(|v| sample.number(v))
+                    .map(|rem| 100.0 - rem)
+            });
+        let used_bps = used_pct.and_then(|v| sample.percent(v));
         lanes.push(QuotaLane {
             observed_at_ms: now_ms,
             source: ProbeSource::GatewayApi,
             reset_interval: None,
             id: format!("proxy:{}", slugify(name)),
             scope: Some(name.to_owned()),
-            window_seconds: obj.get("window_seconds").and_then(Value::as_u64),
+            window_seconds: obj.get("window_seconds").and_then(|v| sample.seconds(v)),
             used_bps,
             resets_at_ms: obj
                 .get("reset_at")
                 .or_else(|| obj.get("resets_at"))
-                .and_then(parse_timestamp_ms),
+                .and_then(|v| sample.timestamp(v)),
             already_reset: false,
             amount: None,
         });

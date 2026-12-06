@@ -33,6 +33,7 @@ pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_millis(5_000);
 
 #[derive(Clone, Copy)]
 struct Sample<'a> {
+    invalid: Option<&'a std::sync::atomic::AtomicBool>,
     cache_dir: Option<&'a Path>,
     started: SystemTime,
     live_clock: bool,
@@ -41,6 +42,42 @@ struct Sample<'a> {
 }
 
 impl Sample<'_> {
+    fn checked<T>(self, value: Option<T>) -> Option<T> {
+        if value.is_none()
+            && let Some(invalid) = self.invalid
+        {
+            invalid.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        value
+    }
+    fn number(self, v: &serde_json::Value) -> Option<f64> {
+        if v.is_null() {
+            None
+        } else {
+            self.checked(v.as_f64())
+        }
+    }
+    fn seconds(self, v: &serde_json::Value) -> Option<u64> {
+        if v.is_null() {
+            None
+        } else {
+            self.checked(v.as_u64().filter(|n| *n > 0))
+        }
+    }
+    fn timestamp(self, v: &serde_json::Value) -> Option<i64> {
+        if v.is_null() {
+            None
+        } else {
+            self.checked(model::parse_timestamp_ms(v))
+        }
+    }
+    fn percent(self, p: f64) -> Option<u32> {
+        self.checked(model::percent_to_bps(p))
+    }
+    fn micros(self, p: f64) -> Option<i64> {
+        self.checked(model::dollars_to_micros(p))
+    }
+
     fn observed(self) -> Self {
         Self {
             at_ms: if self.live_clock {
@@ -169,6 +206,7 @@ pub fn probe_with_options(
         deadline,
     };
     let sample = Sample {
+        invalid: None,
         cache_dir: options.cache_dir.as_deref(),
         started: SystemTime::now(),
         live_clock: options.now_ms.is_none(),
@@ -245,6 +283,11 @@ fn probe_agent(
     if deadline.remaining().is_zero() {
         return failed(agent, sample.at_ms, DiagnosticCode::ProbeTimeout);
     }
+    let invalid = std::sync::atomic::AtomicBool::new(false);
+    let sample = Sample {
+        invalid: Some(&invalid),
+        ..sample
+    };
     let (accounts, mut diagnostics) = match agent {
         "claude" => providers::claude::probe(env, transport, sample, deadline),
         "codex" => providers::codex::probe(env, transport, sample, deadline),
@@ -253,6 +296,9 @@ fn probe_agent(
         _ => providers::standalone(agent, env, transport, sample, deadline),
     };
     let now = fixed_now.unwrap_or_else(current_unix_ms);
+    if invalid.into_inner() {
+        diagnostics.push(ProviderDiagnostic::new(agent, DiagnosticCode::InvalidValue));
+    }
     for account in &accounts {
         if account.lanes.iter().any(|lane| {
             !lane.already_reset
@@ -266,7 +312,23 @@ fn probe_agent(
             diagnostics.push(ProviderDiagnostic::new(agent, DiagnosticCode::InvalidValue));
         }
     }
-    let observed_at_ms = accounts.iter().map(|a| a.observed_at_ms).max();
+    let observed_at_ms = accounts
+        .iter()
+        .filter(|a| {
+            a.reset_credits.is_some()
+                || a.lanes.iter().any(|l| {
+                    l.already_reset
+                        || l.resets_at_ms.is_some()
+                        || l.used_bps.is_some()
+                        || l.amount.as_ref().is_some_and(|v| {
+                            v.used_micros.is_some()
+                                || v.remaining_micros.is_some()
+                                || v.limit_micros.is_some()
+                        })
+                })
+        })
+        .map(|a| a.observed_at_ms)
+        .max();
     let status = if observed_at_ms.is_some() {
         ProbeStatus::Ok
     } else {
@@ -429,6 +491,7 @@ mod tests {
             Some("max"),
             Some("default_claude_max_20x"),
             Sample {
+                invalid: None,
                 cache_dir: None,
                 started: SystemTime::now(),
                 live_clock: false,
@@ -473,6 +536,7 @@ mod tests {
             None,
             ProbeSource::OauthApi,
             Sample {
+                invalid: None,
                 cache_dir: None,
                 started: SystemTime::now(),
                 live_clock: false,
@@ -512,6 +576,7 @@ mod tests {
             "claude",
             sub_body,
             Sample {
+                invalid: None,
                 cache_dir: None,
                 started: SystemTime::now(),
                 live_clock: false,

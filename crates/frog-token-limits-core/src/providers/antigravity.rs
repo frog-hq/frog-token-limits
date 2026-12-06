@@ -147,10 +147,11 @@ pub fn parse_semver_at_least(raw: &str, min: (u32, u32, u32)) -> bool {
 }
 
 fn setup_browser_guard_dir(dir: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(dir)?;
+    use std::io::Write as _;
     for cmd in ["open", "xdg-open"] {
         let p = dir.join(cmd);
-        fs::write(&p, b"#!/bin/sh\nexit 1\n")?;
+        let mut file = fs::File::create_new(&p)?;
+        file.write_all(b"#!/bin/sh\nexit 1\n")?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;

@@ -1,5 +1,5 @@
 use super::{AccountQuota, Adapter, ProbeSource, QuotaLane, Value};
-use crate::model::{QuotaAmount, dollars_to_micros, parse_timestamp_ms, percent_to_bps};
+use crate::model::QuotaAmount;
 pub(super) const ADAPTER: Adapter = Adapter {
     host: Some("openrouter.ai"),
     endpoint: "/api/v1/key",
@@ -9,14 +9,14 @@ pub(super) const ADAPTER: Adapter = Adapter {
 fn parse(agent: &str, json: &Value, sample: crate::Sample<'_>) -> Option<AccountQuota> {
     let now_ms = sample.at_ms;
     let data = json.get("data")?.as_object()?;
-    let limit = data.get("limit").and_then(Value::as_f64);
-    let remaining = data.get("limit_remaining").and_then(Value::as_f64);
+    let limit = data.get("limit").and_then(|v| sample.number(v));
+    let remaining = data.get("limit_remaining").and_then(|v| sample.number(v));
     if !data.contains_key("limit") && !data.contains_key("limit_remaining") {
         return None;
     }
     let used = limit
         .zip(remaining)
-        .and_then(|(l, r)| (l >= r && r >= 0.0).then_some(l - r));
+        .and_then(|(l, r)| sample.checked((l >= r && r >= 0.0).then_some(l - r)));
     let interval = data.get("limit_reset").and_then(Value::as_str);
     let lane = QuotaLane {
         observed_at_ms: now_ms,
@@ -32,16 +32,18 @@ fn parse(agent: &str, json: &Value, sample: crate::Sample<'_>) -> Option<Account
         },
         used_bps: used
             .zip(limit)
-            .and_then(|(u, l)| percent_to_bps(100.0 * u / l)),
+            .and_then(|(u, l)| sample.percent(100.0 * u / l)),
         resets_at_ms: data
             .get("resets_at")
             .or_else(|| data.get("limit_reset_at"))
-            .and_then(parse_timestamp_ms),
+            .and_then(|v| sample.timestamp(v)),
         already_reset: false,
         amount: Some(QuotaAmount {
-            used_micros: used.and_then(dollars_to_micros),
-            limit_micros: limit.filter(|l| *l >= 0.0).and_then(dollars_to_micros),
-            remaining_micros: remaining.filter(|r| *r >= 0.0).and_then(dollars_to_micros),
+            used_micros: used.and_then(|v| sample.micros(v)),
+            limit_micros: limit.filter(|l| *l >= 0.0).and_then(|v| sample.micros(v)),
+            remaining_micros: remaining
+                .filter(|r| *r >= 0.0)
+                .and_then(|v| sample.micros(v)),
             currency: "USD".into(),
         }),
     };

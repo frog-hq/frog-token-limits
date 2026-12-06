@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "CLI probe for AI coding agent rate limits, quota windows, reset timers, and routing capacity"
+description = "CLI probe for AI coding agent rate limits, quota windows, reset timers, and gateway balances"
 
 [dependencies]
 frog-token-limits-core = { path = "../frog-token-limits-core" }

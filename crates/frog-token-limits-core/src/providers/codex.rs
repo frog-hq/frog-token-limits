@@ -11,7 +11,7 @@ use crate::{
     http::{HttpRequest, HttpTransport, decode_jwt_claims},
     model::{
         AccountQuota, DiagnosticCode, ProbeSource, ProviderDiagnostic, QuotaAmount, QuotaLane,
-        dollars_to_micros, parse_timestamp_ms, percent_to_bps, provider_scope, slugify,
+        parse_timestamp_ms, provider_scope, slugify,
     },
     providers::gateway::{GatewayTarget, is_official_provider_host, probe_gateway},
     subprocess::{find_in_path, run_bounded},
@@ -285,12 +285,12 @@ pub fn parse_wham_usage_response(
     let mut lanes = Vec::new();
     if let Some(rl) = obj.get("rate_limit").and_then(Value::as_object) {
         if let Some(lane) =
-            decode_wham_window(now_ms, source, rl.get("primary_window"), "primary", None)
+            decode_wham_window(sample, source, rl.get("primary_window"), "primary", None)
         {
             lanes.push(lane);
         }
         if let Some(lane) = decode_wham_window(
-            now_ms,
+            sample,
             source,
             rl.get("secondary_window"),
             "secondary",
@@ -320,7 +320,7 @@ pub fn parse_wham_usage_response(
                 .and_then(Value::as_object)
                 .unwrap_or(item);
             if let Some(lane) = decode_wham_window(
-                now_ms,
+                sample,
                 source,
                 nested.get("primary_window"),
                 &format!("extra:{slug}-primary"),
@@ -329,7 +329,7 @@ pub fn parse_wham_usage_response(
                 lanes.push(lane);
             }
             if let Some(lane) = decode_wham_window(
-                now_ms,
+                sample,
                 source,
                 nested.get("secondary_window"),
                 &format!("extra:{slug}-secondary"),
@@ -364,7 +364,7 @@ pub fn parse_wham_usage_response(
                 amount: Some(QuotaAmount {
                     used_micros: None,
                     limit_micros: None,
-                    remaining_micros: dollars_to_micros(b),
+                    remaining_micros: sample.micros(b),
                     currency: "CREDITS".to_owned(),
                 }),
             });
@@ -394,33 +394,34 @@ pub fn parse_wham_usage_response(
 }
 
 fn decode_wham_window(
-    now_ms: i64,
+    sample: crate::Sample<'_>,
     source: ProbeSource,
     val: Option<&Value>,
     fallback_id: &str,
     scope: Option<&str>,
 ) -> Option<QuotaLane> {
+    let now_ms = sample.at_ms;
     let obj = val?.as_object()?;
     let pct = obj
         .get("used_percent")
         .or_else(|| obj.get("usedPercent"))
-        .and_then(Value::as_f64);
-    let used_bps = pct.and_then(percent_to_bps);
+        .and_then(|v| sample.number(v));
+    let used_bps = pct.and_then(|v| sample.percent(v));
     let window_seconds = obj
         .get("limit_window_seconds")
         .or_else(|| obj.get("limitWindowSeconds"))
-        .and_then(Value::as_u64)
+        .and_then(|v| sample.seconds(v))
         .or_else(|| {
             obj.get("window_minutes")
                 .or_else(|| obj.get("windowDurationMins"))
-                .and_then(Value::as_u64)
+                .and_then(|v| sample.seconds(v))
                 .and_then(|m| m.checked_mul(60))
         });
     let resets_at_ms = obj
         .get("reset_at")
         .or_else(|| obj.get("resets_at"))
         .or_else(|| obj.get("resetsAt"))
-        .and_then(parse_timestamp_ms);
+        .and_then(|v| sample.timestamp(v));
     let id = if scope.is_none() {
         canonical_window_id(window_seconds)
             .unwrap_or(fallback_id)
@@ -690,10 +691,10 @@ pub fn parse_codex_rate_limits_object(
     let now_ms = sample.at_ms;
     let obj = rl.as_object()?;
     let mut lanes = Vec::new();
-    if let Some(lane) = decode_wham_window(now_ms, source, obj.get("primary"), "primary", None) {
+    if let Some(lane) = decode_wham_window(sample, source, obj.get("primary"), "primary", None) {
         lanes.push(lane);
     }
-    if let Some(lane) = decode_wham_window(now_ms, source, obj.get("secondary"), "secondary", None)
+    if let Some(lane) = decode_wham_window(sample, source, obj.get("secondary"), "secondary", None)
     {
         lanes.push(lane);
     }

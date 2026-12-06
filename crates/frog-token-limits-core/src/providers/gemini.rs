@@ -2,7 +2,7 @@ use serde_json::Value;
 
 use crate::{
     ProbeEnv,
-    http::{HttpError, HttpRequest, HttpTransport, decode_jwt_claims},
+    http::{HttpRequest, HttpTransport, decode_jwt_claims},
     model::{
         AccountQuota, DiagnosticCode, ProbeSource, ProviderDiagnostic, QuotaLane,
         parse_timestamp_ms, provider_scope, remaining_fraction_to_used_bps,
@@ -131,19 +131,7 @@ pub fn probe(
         timeout: deadline.remaining(),
     }) {
         Ok(r) => r,
-        Err(err) => {
-            return (
-                Vec::new(),
-                vec![ProviderDiagnostic {
-                    agent: "gemini".to_owned(),
-                    code: match err {
-                        HttpError::Timeout => DiagnosticCode::ProbeTimeout,
-                        _ => DiagnosticCode::GatewayUnreachable,
-                    },
-                    retry_after_ms: None,
-                }],
-            );
-        }
+        Err(err) => return (vec![], vec![err.diagnostic("gemini")]),
     };
 
     match resp.status {
@@ -203,12 +191,12 @@ pub fn parse_retrieve_quota_response(
         let used_bps = bucket
             .get("remainingFraction")
             .or_else(|| bucket.get("remaining_fraction"))
-            .and_then(Value::as_f64)
-            .and_then(remaining_fraction_to_used_bps);
+            .and_then(|v| sample.number(v))
+            .and_then(|v| sample.checked(remaining_fraction_to_used_bps(v)));
         let resets_at_ms = bucket
             .get("resetTime")
             .or_else(|| bucket.get("reset_time"))
-            .and_then(parse_timestamp_ms);
+            .and_then(|v| sample.timestamp(v));
         let unit = bucket.get("tokenType").and_then(Value::as_str);
         lanes.push(QuotaLane {
             observed_at_ms: now_ms,
@@ -222,7 +210,7 @@ pub fn parse_retrieve_quota_response(
             window_seconds: bucket
                 .get("windowSeconds")
                 .or_else(|| bucket.get("window_seconds"))
-                .and_then(Value::as_u64),
+                .and_then(|v| sample.seconds(v)),
             used_bps,
             resets_at_ms,
             already_reset: false,

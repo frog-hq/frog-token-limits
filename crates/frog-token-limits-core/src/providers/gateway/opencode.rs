@@ -1,5 +1,4 @@
 use super::{AccountQuota, Adapter, ProbeSource, QuotaLane, Value};
-use crate::model::{parse_timestamp_ms, percent_to_bps};
 pub(super) const ADAPTER: Adapter = Adapter {
     host: Some("opencode.ai"),
     endpoint: "/zen/go/v1/usage",
@@ -27,14 +26,14 @@ fn parse(agent: &str, json: &Value, sample: crate::Sample<'_>) -> Option<Account
         let pct = w
             .get("usagePercent")
             .or_else(|| w.get("percent"))
-            .and_then(serde_json::Value::as_f64);
-        let used_bps = pct.and_then(percent_to_bps);
+            .and_then(|v| sample.number(v));
+        let used_bps = pct.and_then(|v| sample.percent(v));
         let resets_at_ms = w
             .get("resetInSec")
             .and_then(serde_json::Value::as_i64)
             .filter(|&s| s > 0)
             .and_then(|s| s.checked_mul(1000)?.checked_add(now_ms))
-            .or_else(|| w.get("resetsAt").and_then(parse_timestamp_ms));
+            .or_else(|| w.get("resetsAt").and_then(|v| sample.timestamp(v)));
         lanes.push(QuotaLane {
             observed_at_ms: now_ms,
             source: ProbeSource::GatewayApi,

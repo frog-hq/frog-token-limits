@@ -7,6 +7,7 @@ use tempfile::TempDir;
 const NOW: i64 = 1_800_000_000_000;
 fn sample() -> Sample<'static> {
     Sample {
+        invalid: None,
         at_ms: NOW,
         salt: None,
         cache_dir: None,
@@ -490,7 +491,7 @@ fn one_budget_covers_sequential_requests() {
     let _report = probe_live(&f.env, &slow, Some("gemini"), NOW, Duration::from_secs(1));
     let budgets = slow.budgets.lock().expect("times");
     assert_eq!(budgets.len(), 2);
-    assert!(budgets[0] - budgets[1] >= Duration::from_millis(50));
+    assert!(budgets[0].saturating_sub(budgets[1]) >= Duration::from_millis(50));
 }
 
 #[test]

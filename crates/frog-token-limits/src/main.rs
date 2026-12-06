@@ -121,7 +121,9 @@ fn print_human_report(report: &LimitsReport, now_ms: i64) {
         let plan = terminal_safe(acc.plan.as_deref().unwrap_or("—"));
         if acc.source == frog_token_limits_core::ProbeSource::SessionLogCache
             || report.outcomes.iter().any(|o| {
-                o.agent == acc.agent && o.status == frog_token_limits_core::ProbeStatus::Failed
+                o.agent == acc.agent
+                    && (o.status == frog_token_limits_core::ProbeStatus::Failed
+                        || o.observed_at_ms.is_some_and(|at| at > acc.observed_at_ms))
             })
         {
             println!(

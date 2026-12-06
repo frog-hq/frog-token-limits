@@ -1,5 +1,5 @@
 use super::{AccountQuota, Adapter, ProbeSource, QuotaLane, Value};
-use crate::model::{QuotaAmount, dollars_to_micros};
+use crate::model::QuotaAmount;
 pub(super) const ADAPTER: Adapter = Adapter {
     host: Some("api.deepseek.com"),
     endpoint: "/user/balance",
@@ -17,7 +17,7 @@ fn parse(agent: &str, json: &Value, sample: crate::Sample<'_>) -> Option<Account
             .get("total_balance")
             .and_then(Value::as_str)
             .and_then(|s| s.parse().ok())
-            .and_then(dollars_to_micros);
+            .and_then(|v| sample.micros(v));
         lanes.push(QuotaLane {
             observed_at_ms: now_ms,
             source: ProbeSource::GatewayApi,

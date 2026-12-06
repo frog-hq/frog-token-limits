@@ -7,7 +7,7 @@ use crate::{
     http::{HttpRequest, HttpTransport},
     model::{
         AccountQuota, DiagnosticCode, ProbeSource, ProviderDiagnostic, QuotaAmount, QuotaLane,
-        dollars_to_micros, parse_timestamp_ms, percent_to_bps, provider_scope, slugify,
+        parse_timestamp_ms, provider_scope, slugify,
     },
     providers::gateway::{GatewayTarget, is_official_provider_host, probe_gateway},
 };
@@ -280,12 +280,12 @@ pub fn parse_oauth_usage_response(
 
     let mut lanes = Vec::new();
     if let Some(lane) =
-        decode_flat_window(now_ms, obj.get("five_hour"), "5h", None, FIVE_HOUR_SECONDS)
+        decode_flat_window(sample, obj.get("five_hour"), "5h", None, FIVE_HOUR_SECONDS)
     {
         lanes.push(lane);
     }
     if let Some(lane) = decode_flat_window(
-        now_ms,
+        sample,
         obj.get("seven_day")
             .or_else(|| obj.get("seven_day_oauth_apps")),
         "7d",
@@ -309,8 +309,8 @@ pub fn parse_oauth_usage_response(
             let pct = entry
                 .get("percent")
                 .or_else(|| entry.get("utilization"))
-                .and_then(Value::as_f64);
-            let used_bps = pct.and_then(percent_to_bps);
+                .and_then(|v| sample.number(v));
+            let used_bps = pct.and_then(|v| sample.percent(v));
             let model_obj = entry
                 .get("scope")
                 .and_then(Value::as_object)
@@ -348,7 +348,7 @@ pub fn parse_oauth_usage_response(
                 scope: Some(display_name.to_owned()),
                 window_seconds: Some(SEVEN_DAY_SECONDS),
                 used_bps,
-                resets_at_ms: entry.get("resets_at").and_then(parse_timestamp_ms),
+                resets_at_ms: entry.get("resets_at").and_then(|v| sample.timestamp(v)),
                 already_reset: false,
                 amount: None,
             });
@@ -362,7 +362,7 @@ pub fn parse_oauth_usage_response(
     ] {
         if !seen_scoped_slugs.contains(slug)
             && let Some(lane) = decode_flat_window(
-                now_ms,
+                sample,
                 obj.get(key),
                 &format!("scoped:{slug}"),
                 Some(label),
@@ -380,7 +380,7 @@ pub fn parse_oauth_usage_response(
         "seven_day_cowork",
     ] {
         if let Some(lane) = decode_flat_window(
-            now_ms,
+            sample,
             obj.get(routine_key),
             "scoped:routines",
             Some("Routines"),
@@ -394,19 +394,19 @@ pub fn parse_oauth_usage_response(
     if let Some(extra) = obj.get("extra_usage").and_then(Value::as_object)
         && extra.get("is_enabled").and_then(Value::as_bool) == Some(true)
     {
-        let limit_cents = extra.get("monthly_limit").and_then(Value::as_f64);
-        let used_cents = extra.get("used_credits").and_then(Value::as_f64);
+        let limit_cents = extra.get("monthly_limit").and_then(|v| sample.number(v));
+        let used_cents = extra.get("used_credits").and_then(|v| sample.number(v));
         let util_bps = extra
             .get("utilization")
-            .and_then(Value::as_f64)
-            .and_then(percent_to_bps);
+            .and_then(|v| sample.number(v))
+            .and_then(|v| sample.percent(v));
         let currency = extra
             .get("currency")
             .and_then(Value::as_str)
             .unwrap_or("USD")
             .to_ascii_uppercase();
         if let (Some(u_cents), Some(l_cents)) = (used_cents, limit_cents)
-            && l_cents > 0.0
+            && sample.checked((l_cents > 0.0).then_some(())).is_some()
         {
             let u_usd = u_cents / 100.0;
             let l_usd = l_cents / 100.0;
@@ -420,14 +420,14 @@ pub fn parse_oauth_usage_response(
                 used_bps: if extra.contains_key("utilization") {
                     util_bps
                 } else {
-                    percent_to_bps((u_usd / l_usd) * 100.0)
+                    sample.percent((u_usd / l_usd) * 100.0)
                 },
                 resets_at_ms: None,
                 already_reset: false,
                 amount: Some(QuotaAmount {
-                    used_micros: dollars_to_micros(u_usd),
-                    limit_micros: dollars_to_micros(l_usd),
-                    remaining_micros: dollars_to_micros(l_usd - u_usd),
+                    used_micros: sample.micros(u_usd),
+                    limit_micros: sample.micros(l_usd),
+                    remaining_micros: sample.micros(l_usd - u_usd),
                     currency,
                 }),
             });
@@ -459,18 +459,19 @@ pub fn parse_oauth_usage_response(
 }
 
 fn decode_flat_window(
-    now_ms: i64,
+    sample: crate::Sample<'_>,
     val: Option<&Value>,
     id: &str,
     scope: Option<&str>,
     window_seconds: u64,
 ) -> Option<QuotaLane> {
+    let now_ms = sample.at_ms;
     let obj = val?.as_object()?;
     let used_bps = obj
         .get("utilization")
-        .and_then(Value::as_f64)
-        .and_then(percent_to_bps);
-    let resets_at_ms = obj.get("resets_at").and_then(parse_timestamp_ms);
+        .and_then(|v| sample.number(v))
+        .and_then(|v| sample.percent(v));
+    let resets_at_ms = obj.get("resets_at").and_then(|v| sample.timestamp(v));
     Some(QuotaLane {
         observed_at_ms: now_ms,
         source: ProbeSource::OauthApi,

@@ -9,18 +9,17 @@ description = "Read-only rate-limit, quota-window, reset-timer, and gateway prob
 
 [dependencies]
 base64.workspace = true
+hmac = "0.13"
+httpdate = "1"
 jiff.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
+toml = "1.1"
 ureq.workspace = true
 url.workspace = true
 
-hmac = "0.13"
-toml = "1.1"
-httpdate = "1"
-
-tempfile.workspace = true
 
 [lints]
 workspace = true

@@ -106,20 +106,31 @@ pub(super) fn probe(
     let old = read(&path);
     if let Some(report) = &old {
         let age = now.saturating_sub(report.sampled_at_ms);
-        let active_backoff = report
-            .diagnostics
-            .iter()
-            .any(|d| d.retry_after_ms.is_some_and(|until| until > now));
-        if active_backoff || waited || (!options.fresh && (0..=options.cache_ttl_ms).contains(&age))
-        {
+        if waited || (!options.fresh && (0..=options.cache_ttl_ms).contains(&age)) {
             return report.projected_at(now);
         }
     }
     let mut report = live();
-    if report.outcomes[0].status == ProbeStatus::Failed
-        && let Some(previous) = old
-    {
-        report.accounts = previous.accounts;
+    if let Some(previous) = old {
+        match report.outcomes[0].status {
+            ProbeStatus::Failed if !previous.accounts.is_empty() => {
+                report.accounts = previous.accounts;
+            }
+            ProbeStatus::Ok if !report.diagnostics.is_empty() => {
+                let retained = previous
+                    .accounts
+                    .into_iter()
+                    .filter(|old| {
+                        !report
+                            .accounts
+                            .iter()
+                            .any(|new| new.source == old.source && new.via == old.via)
+                    })
+                    .collect::<Vec<_>>();
+                report.accounts.extend(retained);
+            }
+            _ => {}
+        }
         report.normalize_at(now);
     }
     if serde_json::to_vec(&report)

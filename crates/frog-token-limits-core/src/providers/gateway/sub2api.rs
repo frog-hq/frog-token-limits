@@ -1,5 +1,5 @@
 use super::{AccountQuota, Adapter, ProbeSource, QuotaLane, Value};
-use crate::model::{QuotaAmount, dollars_to_micros, parse_timestamp_ms, percent_to_bps, slugify};
+use crate::model::{QuotaAmount, slugify};
 pub(super) const ADAPTER: Adapter = Adapter {
     host: None,
     endpoint: "/v1/usage?days=30&timezone=UTC",
@@ -22,20 +22,20 @@ fn parse(agent: &str, json: &Value, sample: crate::Sample<'_>) -> Option<Account
                 .and_then(Value::as_str)
                 .unwrap_or("window");
             let window_seconds = parse_window_seconds(window_label);
-            let used = item.get("used").and_then(Value::as_f64);
-            let limit = item.get("limit").and_then(Value::as_f64);
+            let used = item.get("used").and_then(|v| sample.number(v));
+            let limit = item.get("limit").and_then(|v| sample.number(v));
             let pct = item
                 .get("used_percent")
-                .and_then(Value::as_f64)
+                .and_then(|v| sample.number(v))
                 .or_else(|| match (used, limit) {
                     (Some(u), Some(l)) if l > 0.0 => Some((u / l) * 100.0),
                     _ => None,
                 });
-            let used_bps = pct.and_then(percent_to_bps);
+            let used_bps = pct.and_then(|v| sample.percent(v));
             let resets_at_ms = item
                 .get("reset_at")
                 .or_else(|| item.get("resets_at"))
-                .and_then(parse_timestamp_ms);
+                .and_then(|v| sample.timestamp(v));
             lanes.push(QuotaLane {
                 observed_at_ms: now_ms,
                 source: ProbeSource::GatewayApi,
@@ -52,16 +52,16 @@ fn parse(agent: &str, json: &Value, sample: crate::Sample<'_>) -> Option<Account
     }
 
     if let Some(quota) = obj.get("quota").and_then(Value::as_object) {
-        let limit = quota.get("limit").and_then(Value::as_f64);
-        let used = quota.get("used").and_then(Value::as_f64);
-        let remaining = quota.get("remaining").and_then(Value::as_f64);
+        let limit = quota.get("limit").and_then(|v| sample.number(v));
+        let used = quota.get("used").and_then(|v| sample.number(v));
+        let remaining = quota.get("remaining").and_then(|v| sample.number(v));
         let unit = quota
             .get("unit")
             .and_then(Value::as_str)
             .unwrap_or("USD")
             .to_owned();
         if let (Some(u), Some(l)) = (used, limit)
-            && l > 0.0
+            && sample.checked((l > 0.0).then_some(())).is_some()
         {
             lanes.push(QuotaLane {
                 observed_at_ms: now_ms,
@@ -70,13 +70,13 @@ fn parse(agent: &str, json: &Value, sample: crate::Sample<'_>) -> Option<Account
                 id: "sub2api:quota".to_owned(),
                 scope: None,
                 window_seconds: None,
-                used_bps: percent_to_bps((u / l) * 100.0),
+                used_bps: sample.percent((u / l) * 100.0),
                 resets_at_ms: None,
                 already_reset: false,
                 amount: Some(QuotaAmount {
-                    used_micros: dollars_to_micros(u),
-                    limit_micros: dollars_to_micros(l),
-                    remaining_micros: remaining.and_then(dollars_to_micros),
+                    used_micros: sample.micros(u),
+                    limit_micros: sample.micros(l),
+                    remaining_micros: remaining.and_then(|v| sample.micros(v)),
                     currency: unit,
                 }),
             });
@@ -94,10 +94,10 @@ fn parse(agent: &str, json: &Value, sample: crate::Sample<'_>) -> Option<Account
                 "monthly_limit_usd",
             ),
         ] {
-            let used = sub.get(used_k).and_then(Value::as_f64);
-            let limit = sub.get(limit_k).and_then(Value::as_f64);
+            let used = sub.get(used_k).and_then(|v| sample.number(v));
+            let limit = sub.get(limit_k).and_then(|v| sample.number(v));
             if let (Some(u), Some(l)) = (used, limit)
-                && l > 0.0
+                && sample.checked((l > 0.0).then_some(())).is_some()
             {
                 lanes.push(QuotaLane {
                     observed_at_ms: now_ms,
@@ -110,13 +110,13 @@ fn parse(agent: &str, json: &Value, sample: crate::Sample<'_>) -> Option<Account
                     } else {
                         Some(sec)
                     },
-                    used_bps: percent_to_bps((u / l) * 100.0),
+                    used_bps: sample.percent((u / l) * 100.0),
                     resets_at_ms: None,
                     already_reset: false,
                     amount: Some(QuotaAmount {
-                        used_micros: dollars_to_micros(u),
-                        limit_micros: dollars_to_micros(l),
-                        remaining_micros: dollars_to_micros(l - u),
+                        used_micros: sample.micros(u),
+                        limit_micros: sample.micros(l),
+                        remaining_micros: sample.micros(l - u),
                         currency: "USD".to_owned(),
                     }),
                 });
@@ -128,7 +128,7 @@ fn parse(agent: &str, json: &Value, sample: crate::Sample<'_>) -> Option<Account
         && let Some(bal) = obj
             .get("balance")
             .or_else(|| obj.get("remaining"))
-            .and_then(Value::as_f64)
+            .and_then(|v| sample.number(v))
     {
         let unit = obj
             .get("unit")
@@ -148,7 +148,7 @@ fn parse(agent: &str, json: &Value, sample: crate::Sample<'_>) -> Option<Account
             amount: Some(QuotaAmount {
                 used_micros: None,
                 limit_micros: None,
-                remaining_micros: dollars_to_micros(bal),
+                remaining_micros: sample.micros(bal),
                 currency: unit,
             }),
         });
@@ -172,7 +172,7 @@ fn parse(agent: &str, json: &Value, sample: crate::Sample<'_>) -> Option<Account
             expires_at_ms: json
                 .pointer("/subscription/expires_at")
                 .or_else(|| obj.get("expires_at"))
-                .and_then(parse_timestamp_ms),
+                .and_then(|v| sample.timestamp(v)),
             agent: agent.to_owned(),
             account_scope: None,
             plan,
