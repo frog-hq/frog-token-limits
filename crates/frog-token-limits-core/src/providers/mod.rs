@@ -25,6 +25,42 @@ pub(super) fn standalone(
     sample: crate::Sample<'_>,
     deadline: crate::Deadline,
 ) -> (Vec<AccountQuota>, Vec<ProviderDiagnostic>) {
+    if agent == "openrouter" && env.var("OPENROUTER_API_KEY").is_none() {
+        let codex = env.var("OPENAI_BASE_URL").zip(env.var("OPENAI_API_KEY"));
+        let claude_dir = env
+            .var("CLAUDE_CONFIG_DIR")
+            .map_or_else(|| env.home_dir.join(".claude"), std::path::PathBuf::from);
+        let claude = claude::detect_settings_gateway(&claude_dir, env)
+            .ok()
+            .flatten()
+            .map(|t| (t.base_url, t.token));
+        let mut accounts = Vec::new();
+        let mut diags = Vec::new();
+        for (base_url, token) in [codex, claude]
+            .into_iter()
+            .flatten()
+            .filter(|(base, _)| {
+                crate::http::validated_base(base)
+                    .is_some_and(|u| u.host_str() == Some("openrouter.ai"))
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            match probe_gateway(
+                &GatewayTarget {
+                    agent: agent.into(),
+                    base_url,
+                    token,
+                },
+                transport,
+                sample,
+                deadline,
+            ) {
+                Ok(a) => accounts.push(a),
+                Err(d) => diags.push(d),
+            }
+        }
+        return (accounts, diags);
+    }
     let (base, key) = match agent {
         "sub2api" => (env.var("SUB2API_BASE_URL"), env.var("SUB2API_API_KEY")),
         "openrouter" => (

@@ -106,7 +106,7 @@ pub(super) fn probe_gateway(
             return Err(diagnostic);
         }
         let json = serde_json::from_slice(&response.body).map_err(|_| diagnostic.clone())?;
-        if let Some(mut account) = (adapter.parse)(agent, &json, sample) {
+        if let Some(mut account) = (adapter.parse)(agent, &json, sample.observed()) {
             let key_digest = crate::model::hex(&Sha256::digest(target.token.trim().as_bytes()));
             account.account_scope =
                 account_scope_hash(agent, &format!("{origin}:{key_digest}"), sample.salt);

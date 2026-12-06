@@ -31,9 +31,7 @@ fn parse(agent: &str, json: &Value, sample: crate::Sample<'_>) -> Option<Account
                     (Some(u), Some(l)) if l > 0.0 => Some((u / l) * 100.0),
                     _ => None,
                 });
-            let Some(used_bps) = pct.and_then(percent_to_bps) else {
-                continue;
-            };
+            let used_bps = pct.and_then(percent_to_bps);
             let resets_at_ms = item
                 .get("reset_at")
                 .or_else(|| item.get("resets_at"))
@@ -45,7 +43,7 @@ fn parse(agent: &str, json: &Value, sample: crate::Sample<'_>) -> Option<Account
                 id: format!("sub2api:{}", slugify(window_label)),
                 scope: None,
                 window_seconds,
-                used_bps: Some(used_bps),
+                used_bps,
                 resets_at_ms,
                 already_reset: false,
                 amount: None,

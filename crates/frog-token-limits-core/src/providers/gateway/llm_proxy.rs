@@ -20,9 +20,7 @@ fn parse(agent: &str, json: &Value, sample: crate::Sample<'_>) -> Option<Account
                 .and_then(Value::as_f64)
                 .map(|rem| 100.0 - rem)
         });
-        let Some(used_bps) = used_pct.and_then(percent_to_bps) else {
-            return;
-        };
+        let used_bps = used_pct.and_then(percent_to_bps);
         lanes.push(QuotaLane {
             observed_at_ms: now_ms,
             source: ProbeSource::GatewayApi,
@@ -30,7 +28,7 @@ fn parse(agent: &str, json: &Value, sample: crate::Sample<'_>) -> Option<Account
             id: format!("proxy:{}", slugify(name)),
             scope: Some(name.to_owned()),
             window_seconds: obj.get("window_seconds").and_then(Value::as_u64),
-            used_bps: Some(used_bps),
+            used_bps,
             resets_at_ms: obj
                 .get("reset_at")
                 .or_else(|| obj.get("resets_at"))

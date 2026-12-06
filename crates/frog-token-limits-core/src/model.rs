@@ -131,8 +131,7 @@ impl AccountQuota {
             .iter()
             .filter(|lane| !lane.already_reset)
             .filter_map(|lane| lane.used_bps)
-            .max()
-            .or_else(|| self.lanes.iter().filter_map(|lane| lane.used_bps).max());
+            .max();
 
         let exhausted_reset = self
             .lanes
@@ -279,7 +278,7 @@ pub fn fraction_to_bps(fraction: f64) -> Option<u32> {
 
 #[must_use]
 pub fn remaining_fraction_to_used_bps(remaining: f64) -> Option<u32> {
-    if !remaining.is_finite() {
+    if !(0.0..=1.0).contains(&remaining) {
         return None;
     }
     fraction_to_bps(1.0 - remaining)
@@ -308,7 +307,7 @@ pub fn parse_timestamp_ms(value: &serde_json::Value) -> Option<i64> {
                     i.checked_mul(1_000)
                 }
             } else if let Some(f) = num.as_f64() {
-                if !f.is_finite() || f <= 0.0 {
+                if !f.is_finite() || f <= 0.0 || f >= 9_223_372_036_854_775_808.0 {
                     return None;
                 }
                 #[allow(clippy::cast_possible_truncation)]

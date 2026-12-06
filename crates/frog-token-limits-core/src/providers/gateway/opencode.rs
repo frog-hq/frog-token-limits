@@ -28,9 +28,7 @@ fn parse(agent: &str, json: &Value, sample: crate::Sample<'_>) -> Option<Account
             .get("usagePercent")
             .or_else(|| w.get("percent"))
             .and_then(serde_json::Value::as_f64);
-        let Some(used_bps) = pct.and_then(percent_to_bps) else {
-            continue;
-        };
+        let used_bps = pct.and_then(percent_to_bps);
         let resets_at_ms = w
             .get("resetInSec")
             .and_then(serde_json::Value::as_i64)
@@ -48,7 +46,7 @@ fn parse(agent: &str, json: &Value, sample: crate::Sample<'_>) -> Option<Account
             } else {
                 Some(sec)
             },
-            used_bps: Some(used_bps),
+            used_bps,
             resets_at_ms,
             already_reset: false,
             amount: None,

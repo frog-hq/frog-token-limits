@@ -33,10 +33,23 @@ pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_millis(5_000);
 
 #[derive(Clone, Copy)]
 struct Sample<'a> {
+    live_clock: bool,
     at_ms: i64,
     salt: Option<&'a [u8]>,
 }
 
+impl Sample<'_> {
+    fn observed(self) -> Self {
+        Self {
+            at_ms: if self.live_clock {
+                current_unix_ms()
+            } else {
+                self.at_ms
+            },
+            ..self
+        }
+    }
+}
 #[derive(Clone, Copy)]
 struct Deadline(std::time::Instant);
 impl Deadline {
@@ -154,6 +167,7 @@ pub fn probe_with_options(
         deadline,
     };
     let sample = Sample {
+        live_clock: options.now_ms.is_none(),
         at_ms: now_ms,
         salt: options.scope_salt.as_deref(),
     };
@@ -227,21 +241,15 @@ fn probe_agent(
     if deadline.remaining().is_zero() {
         return failed(agent, sample.at_ms, DiagnosticCode::ProbeTimeout);
     }
-    let (mut accounts, mut diagnostics) = match agent {
+    let (accounts, mut diagnostics) = match agent {
         "claude" => providers::claude::probe(env, transport, sample, deadline),
         "codex" => providers::codex::probe(env, transport, sample, deadline),
         "gemini" => providers::gemini::probe(env, transport, sample, deadline),
-        "agy" => providers::antigravity::probe(env, sample.at_ms, deadline),
+        "agy" => providers::antigravity::probe(env, sample, deadline),
         _ => providers::standalone(agent, env, transport, sample, deadline),
     };
     let now = fixed_now.unwrap_or_else(current_unix_ms);
-    for account in &mut accounts {
-        if account.source != ProbeSource::SessionLogCache {
-            account.observed_at_ms = now;
-            for lane in &mut account.lanes {
-                lane.observed_at_ms = now;
-            }
-        }
+    for account in &accounts {
         if account.lanes.iter().any(|lane| {
             !lane.already_reset
                 && lane.used_bps.is_none()
@@ -417,6 +425,7 @@ mod tests {
             Some("max"),
             Some("default_claude_max_20x"),
             Sample {
+                live_clock: false,
                 at_ms: now_ms,
                 salt: None,
             },
@@ -458,6 +467,7 @@ mod tests {
             None,
             ProbeSource::OauthApi,
             Sample {
+                live_clock: false,
                 at_ms: before_reset,
                 salt: None,
             },
@@ -494,6 +504,7 @@ mod tests {
             "claude",
             sub_body,
             Sample {
+                live_clock: false,
                 at_ms: now_ms,
                 salt: None,
             },

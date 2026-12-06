@@ -67,7 +67,8 @@ pub fn probe(
     let base = read_chatgpt_base_url(&codex_home);
     let auth = load_codex_auth(&codex_home, now_ms);
     let mut live = None;
-    let mut allow_rpc = base.is_ok();
+    let rpc_base = base.as_ref().ok().cloned();
+    let mut allow_rpc = true;
     match (auth, base) {
         (Ok(Some(auth)), Ok(base)) => {
             match fetch_wham_usage(&auth, &base, transport, sample, deadline) {
@@ -83,11 +84,12 @@ pub fn probe(
     }
     if live.is_none()
         && allow_rpc
+        && let Some(base) = rpc_base
         && env.allow_cli_subprocess
         && !deadline.remaining().is_zero()
         && let Some(bin) = find_in_path("codex", env.path_os())
     {
-        match probe_app_server_rpc(&bin, &codex_home, env, sample, deadline) {
+        match probe_app_server_rpc(&bin, &codex_home, &base, env, sample, deadline) {
             Ok(acc) => live = Some(acc),
             Err(diag) => diagnostics.push(diag),
         }
@@ -170,7 +172,7 @@ pub fn parse_codex_auth_json(
         .and_then(|c| c.get("exp"))
         .and_then(parse_timestamp_ms)
     {
-        if exp_ms <= now_ms + 60_000 {
+        if exp_ms <= now_ms.saturating_add(60_000) {
             return Err(ProviderDiagnostic {
                 agent: "codex".to_owned(),
                 code: DiagnosticCode::CredentialsExpired,
@@ -252,7 +254,7 @@ fn fetch_wham_usage(
             auth.account_id.as_deref().unwrap_or_default(),
             auth.plan_hint.as_deref(),
             ProbeSource::OauthApi,
-            sample,
+            sample.observed(),
         )
         .ok_or(ProviderDiagnostic {
             agent: "codex".to_owned(),
@@ -320,7 +322,7 @@ pub fn parse_wham_usage_response(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("Spark");
+                .unwrap_or("Additional limit");
             let scope_label = clean_codex_scope_label(raw_name);
             let slug = slugify(&scope_label);
             let nested = item
@@ -357,7 +359,7 @@ pub fn parse_wham_usage_response(
                 .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
         });
         if let Some(b) = bal
-            && b > 0.0
+            && b >= 0.0
         {
             lanes.push(QuotaLane {
                 observed_at_ms: now_ms,
@@ -412,8 +414,8 @@ fn decode_wham_window(
     let pct = obj
         .get("used_percent")
         .or_else(|| obj.get("usedPercent"))
-        .and_then(Value::as_f64)?;
-    let used_bps = percent_to_bps(pct)?;
+        .and_then(Value::as_f64);
+    let used_bps = pct.and_then(percent_to_bps);
     let window_seconds = obj
         .get("limit_window_seconds")
         .or_else(|| obj.get("limitWindowSeconds"))
@@ -443,7 +445,7 @@ fn decode_wham_window(
         id,
         scope: scope.map(str::to_owned),
         window_seconds,
-        used_bps: Some(used_bps),
+        used_bps,
         resets_at_ms,
         already_reset: false,
         amount: None,
@@ -453,6 +455,7 @@ fn decode_wham_window(
 fn probe_app_server_rpc(
     codex_bin: &Path,
     codex_home: &Path,
+    base: &str,
     env: &ProbeEnv,
     sample: crate::Sample<'_>,
     deadline: crate::Deadline,
@@ -471,9 +474,18 @@ fn probe_app_server_rpc(
         ("CODEX_HOME", codex_home.as_os_str()),
         ("HOME", env.home_dir.as_os_str()),
     ];
+    let base_override = format!("chatgpt_base_url={}", toml::Value::String(base.to_owned()));
     let out = run_bounded(
         codex_bin,
-        &["-s", "read-only", "-a", "never", "app-server"],
+        &[
+            "-c",
+            &base_override,
+            "-s",
+            "read-only",
+            "-a",
+            "never",
+            "app-server",
+        ],
         &child_envs,
         None,
         Some(rpc_input.as_bytes()),
@@ -486,7 +498,7 @@ fn probe_app_server_rpc(
             DiagnosticCode::ProbeTimeout,
         ));
     }
-    parse_app_server_stdout(&out.stdout, sample)
+    parse_app_server_stdout(&out.stdout, sample.observed())
         .ok_or_else(|| ProviderDiagnostic::new("codex", DiagnosticCode::ParseFailed))
 }
 
@@ -601,7 +613,21 @@ pub fn read_latest_session_rate_limits(
 ) -> Option<AccountQuota> {
     let sessions_dir = codex_home.join("sessions");
     let newest = find_newest_jsonl(&sessions_dir, 4, deadline)?;
-    let mut file = fs::File::open(&newest).ok()?;
+    let mut open = fs::File::options();
+    open.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open.custom_flags(
+            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK)
+                .bits()
+                .cast_signed(),
+        );
+    }
+    let mut file = open.open(&newest).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
     let len = file.metadata().ok()?.len();
     let offset = len.saturating_sub(TAIL_BYTES);
     file.seek(SeekFrom::Start(offset)).ok()?;
@@ -616,7 +642,12 @@ pub fn read_latest_session_rate_limits(
         let Ok(val) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        let Some(rl) = val.get("payload").and_then(|p| p.get("rate_limits")) else {
+        if val.get("type").and_then(Value::as_str) != Some("event_msg")
+            || val.pointer("/payload/type").and_then(Value::as_str) != Some("token_count")
+        {
+            continue;
+        }
+        let Some(rl) = val.pointer("/payload/rate_limits") else {
             continue;
         };
         let Some(observed) = val

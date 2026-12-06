@@ -18,7 +18,7 @@ use crate::{
 #[must_use]
 pub fn probe(
     env: &ProbeEnv,
-    now_ms: i64,
+    sample: crate::Sample<'_>,
     deadline: crate::Deadline,
 ) -> (Vec<AccountQuota>, Vec<ProviderDiagnostic>) {
     let Some(binary) = resolve_agy_binary(env) else {
@@ -81,7 +81,7 @@ pub fn probe(
             }],
         ),
         Ok(out) if out.exit_code == Some(0) => {
-            if let Some(acc) = parse_cli_usage_report(&out.stdout, now_ms) {
+            if let Some(acc) = parse_cli_usage_report(&out.stdout, sample.observed().at_ms) {
                 (vec![acc], Vec::new())
             } else {
                 failed(DiagnosticCode::ParseFailed)
@@ -216,9 +216,7 @@ pub fn parse_cli_usage_report(body: &[u8], now_ms: i64) -> Option<AccountQuota> 
                         })
                         .and_then(Value::as_f64)
                 });
-            let Some(used_bps) = rem.and_then(remaining_fraction_to_used_bps) else {
-                continue;
-            };
+            let used_bps = rem.and_then(remaining_fraction_to_used_bps);
             let bucket_id = bucket
                 .get("bucket_id")
                 .or_else(|| bucket.get("bucketId"))
@@ -243,7 +241,7 @@ pub fn parse_cli_usage_report(body: &[u8], now_ms: i64) -> Option<AccountQuota> 
                 id: format!("agy:{}:{}", slugify(&short_group), slugify(bucket_id)),
                 scope: Some(short_group.clone()),
                 window_seconds,
-                used_bps: Some(used_bps),
+                used_bps,
                 resets_at_ms,
                 already_reset: false,
                 amount: None,

@@ -46,12 +46,14 @@ impl HttpTransport for UreqTransport {
             return Err(HttpError::InsecureOrigin);
         }
 
-        let config = ureq::Agent::config_builder()
+        let mut config = ureq::Agent::config_builder()
             .timeout_global(Some(request.timeout))
             .http_status_as_error(false)
-            .max_redirects(0)
-            .build();
-        let agent: ureq::Agent = config.into();
+            .max_redirects(0);
+        if parsed.scheme() == "http" {
+            config = config.proxy(None);
+        }
+        let agent: ureq::Agent = config.build().into();
 
         let response = if request.method.eq_ignore_ascii_case("POST") {
             let mut req = agent.post(&request.url);
@@ -69,13 +71,10 @@ impl HttpTransport for UreqTransport {
         };
 
         let mut resp = response.map_err(|err| {
-            let msg = err.to_string();
-            if msg.to_ascii_lowercase().contains("timed out")
-                || msg.to_ascii_lowercase().contains("timeout")
-            {
+            if matches!(err, ureq::Error::Timeout(_)) {
                 HttpError::Timeout
             } else {
-                HttpError::Network(msg)
+                HttpError::Network("request failed".into())
             }
         })?;
 
@@ -86,16 +85,27 @@ impl HttpTransport for UreqTransport {
             .and_then(|v| v.to_str().ok())
             .and_then(parse_retry_after);
 
+        if status != 200 && status != 403 {
+            return Ok(HttpResponse {
+                status,
+                retry_after_seconds,
+                body: Vec::new(),
+            });
+        }
         let mut body = Vec::new();
         let mut reader = resp
             .body_mut()
             .as_reader()
             .take((MAX_RESPONSE_BYTES + 1) as u64);
-        reader
-            .read_to_end(&mut body)
-            .map_err(|err| HttpError::Network(err.to_string()))?;
+        reader.read_to_end(&mut body).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::TimedOut {
+                HttpError::Timeout
+            } else {
+                HttpError::Network("response read failed".into())
+            }
+        })?;
         if body.len() > MAX_RESPONSE_BYTES {
-            body.truncate(MAX_RESPONSE_BYTES);
+            return Err(HttpError::Network("response exceeds limit".into()));
         }
 
         Ok(HttpResponse {

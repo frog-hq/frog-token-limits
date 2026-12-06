@@ -151,7 +151,7 @@ pub fn probe(
             &resp.body,
             identity_seed,
             plan_label.as_deref(),
-            sample,
+            sample.observed(),
         ) {
             Some(acc) => (vec![acc], Vec::new()),
             None => (vec![], vec![resp.diagnostic("gemini", now_ms)]),

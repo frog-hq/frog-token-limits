@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, fs, path::Path};
+use std::{collections::BTreeSet, path::Path};
 
 use serde_json::Value;
 
@@ -17,7 +17,6 @@ const OAUTH_BETA_HEADER: &str = "oauth-2025-04-20";
 const FIVE_HOUR_SECONDS: u64 = 5 * 3_600;
 const SEVEN_DAY_SECONDS: u64 = 7 * 86_400;
 const MAX_RESET_GRANTS: usize = 200;
-const MAX_AVAILABLE_RESETS: u32 = 50;
 
 redacted_debug!(ClaudeCred);
 #[derive(Clone)]
@@ -45,13 +44,14 @@ pub fn probe(
         .var("CLAUDE_CONFIG_DIR")
         .map_or_else(|| env.home_dir.join(".claude"), std::path::PathBuf::from);
 
-    if let Some(gw) = detect_settings_gateway(&claude_dir, env) {
-        match probe_gateway(&gw, transport, sample, deadline) {
+    match detect_settings_gateway(&claude_dir, env) {
+        Ok(Some(gw)) => match probe_gateway(&gw, transport, sample, deadline) {
             Ok(acc) => accounts.push(acc),
             Err(diag) => diagnostics.push(diag),
-        }
+        },
+        Ok(None) => {}
+        Err(diag) => diagnostics.push(diag),
     }
-
     match load_claude_credentials(&claude_dir, env, now_ms, deadline) {
         Ok(Some(cred)) => match fetch_oauth_usage(&cred, transport, sample, deadline) {
             Ok(acc) => accounts.push(acc),
@@ -64,42 +64,47 @@ pub fn probe(
     (accounts, diagnostics)
 }
 
-fn detect_settings_gateway(claude_dir: &Path, env: &ProbeEnv) -> Option<GatewayTarget> {
-    if let (Some(base), Some(tok)) = (
-        env.var("ANTHROPIC_BASE_URL"),
-        env.var("ANTHROPIC_AUTH_TOKEN")
-            .or_else(|| env.var("ANTHROPIC_API_KEY")),
-    ) && !base.trim().is_empty()
-        && !tok.trim().is_empty()
-        && !is_official_provider_host(&base)
-    {
-        return Some(GatewayTarget {
-            agent: "claude".to_owned(),
-            base_url: base,
-            token: tok,
-        });
+pub(super) fn detect_settings_gateway(
+    claude_dir: &Path,
+    env: &ProbeEnv,
+) -> Result<Option<GatewayTarget>, ProviderDiagnostic> {
+    let invalid = || ProviderDiagnostic::new("claude", DiagnosticCode::ParseFailed);
+    let env_base = env.var("ANTHROPIC_BASE_URL");
+    let configured = if let Some(base) = env_base {
+        Some((
+            base,
+            env.var("ANTHROPIC_AUTH_TOKEN")
+                .or_else(|| env.var("ANTHROPIC_API_KEY")),
+        ))
+    } else {
+        let Some(raw) = crate::read_optional(&claude_dir.join("settings.json"), "claude")? else {
+            return Ok(None);
+        };
+        let json: Value = serde_json::from_str(&raw).map_err(|_| invalid())?;
+        json.pointer("/env/ANTHROPIC_BASE_URL")
+            .and_then(Value::as_str)
+            .map(|base| {
+                (
+                    base.to_owned(),
+                    json.pointer("/env/ANTHROPIC_AUTH_TOKEN")
+                        .or_else(|| json.pointer("/env/ANTHROPIC_API_KEY"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                )
+            })
+    };
+    let Some((base_url, token)) = configured else {
+        return Ok(None);
+    };
+    if is_official_provider_host(&base_url) {
+        return Ok(None);
     }
-
-    let raw = fs::read_to_string(claude_dir.join("settings.json")).ok()?;
-    let json: Value = serde_json::from_str(&raw).ok()?;
-    let env_obj = json.get("env")?.as_object()?;
-    let base = env_obj.get("ANTHROPIC_BASE_URL")?.as_str()?.trim();
-    if base.is_empty() || is_official_provider_host(base) {
-        return None;
-    }
-    let token = env_obj
-        .get("ANTHROPIC_AUTH_TOKEN")
-        .or_else(|| env_obj.get("ANTHROPIC_API_KEY"))
-        .and_then(Value::as_str)?
-        .trim();
-    if token.is_empty() {
-        return None;
-    }
-    Some(GatewayTarget {
-        agent: "claude".to_owned(),
-        base_url: base.to_owned(),
-        token: token.to_owned(),
-    })
+    let token = token.filter(|t| !t.trim().is_empty()).ok_or_else(invalid)?;
+    Ok(Some(GatewayTarget {
+        agent: "claude".into(),
+        base_url,
+        token,
+    }))
 }
 
 fn load_claude_credentials(
@@ -241,7 +246,7 @@ fn fetch_oauth_usage(
             &cred.identity_seed,
             cred.subscription_type.as_deref(),
             cred.rate_limit_tier.as_deref(),
-            sample,
+            sample.observed(),
         )
         .ok_or(ProviderDiagnostic {
             agent: "claude".to_owned(),
@@ -305,9 +310,7 @@ pub fn parse_oauth_usage_response(
                 .get("percent")
                 .or_else(|| entry.get("utilization"))
                 .and_then(Value::as_f64);
-            let Some(used_bps) = pct.and_then(percent_to_bps) else {
-                continue;
-            };
+            let used_bps = pct.and_then(percent_to_bps);
             let model_obj = entry
                 .get("scope")
                 .and_then(Value::as_object)
@@ -344,7 +347,7 @@ pub fn parse_oauth_usage_response(
                 id: format!("scoped:{slug}"),
                 scope: Some(display_name.to_owned()),
                 window_seconds: Some(SEVEN_DAY_SECONDS),
-                used_bps: Some(used_bps),
+                used_bps,
                 resets_at_ms: entry.get("resets_at").and_then(parse_timestamp_ms),
                 already_reset: false,
                 amount: None,
@@ -414,7 +417,11 @@ pub fn parse_oauth_usage_response(
                 id: "extra_usage".to_owned(),
                 scope: Some("Extra".to_owned()),
                 window_seconds: crate::model::calendar_month_seconds(now_ms),
-                used_bps: util_bps.or_else(|| percent_to_bps((u_usd / l_usd) * 100.0)),
+                used_bps: if extra.contains_key("utilization") {
+                    util_bps
+                } else {
+                    percent_to_bps((u_usd / l_usd) * 100.0)
+                },
                 resets_at_ms: None,
                 already_reset: false,
                 amount: Some(QuotaAmount {
@@ -459,8 +466,10 @@ fn decode_flat_window(
     window_seconds: u64,
 ) -> Option<QuotaLane> {
     let obj = val?.as_object()?;
-    let utilization = obj.get("utilization")?.as_f64()?;
-    let used_bps = percent_to_bps(utilization)?;
+    let used_bps = obj
+        .get("utilization")
+        .and_then(Value::as_f64)
+        .and_then(percent_to_bps);
     let resets_at_ms = obj.get("resets_at").and_then(parse_timestamp_ms);
     Some(QuotaLane {
         observed_at_ms: now_ms,
@@ -469,7 +478,7 @@ fn decode_flat_window(
         id: id.to_owned(),
         scope: scope.map(str::to_owned),
         window_seconds: Some(window_seconds),
-        used_bps: Some(used_bps),
+        used_bps,
         resets_at_ms,
         already_reset: false,
         amount: None,
@@ -516,12 +525,9 @@ fn parse_cedar_ember_resets(val: Option<&Value>, now_ms: i64) -> Option<u32> {
         {
             continue;
         }
-        total = total.saturating_add(left);
-        if total > MAX_AVAILABLE_RESETS {
-            return None;
-        }
+        total = total.checked_add(left)?;
     }
-    (total > 0).then_some(total)
+    Some(total)
 }
 
 fn infer_claude_plan(
