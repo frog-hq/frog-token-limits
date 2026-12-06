@@ -359,7 +359,16 @@ fn probe_agent(
         diagnostics,
     )
 }
+const GEMINI_OAUTH_CREDENTIALS: &str = ".gemini/oauth_creds.json";
+
 fn present(agent: &str, env: &ProbeEnv) -> bool {
+    if agent == "gemini" {
+        return env
+            .home_dir
+            .join(GEMINI_OAUTH_CREDENTIALS)
+            .try_exists()
+            .unwrap_or(true);
+    }
     let (binary, dir, keys): (&str, &str, &[&str]) = match agent {
         "claude" => (
             "claude",
@@ -377,7 +386,6 @@ fn present(agent: &str, env: &ProbeEnv) -> bool {
             &["CODEX_HOME", "OPENAI_BASE_URL", "OPENAI_API_KEY"],
         ),
         "agy" => ("agy", ".gemini/antigravity", &["ANTIGRAVITY_CLI_PATH"]),
-        "gemini" => ("gemini", ".gemini", &[]),
         _ => return false,
     };
     keys.iter().any(|k| env.vars.contains_key(*k))

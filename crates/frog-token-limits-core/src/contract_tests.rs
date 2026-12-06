@@ -228,6 +228,12 @@ fn absent_parse_failure_and_http_statuses_are_distinct() {
             .all(|o| o.status == ProbeStatus::Absent)
     );
     assert_eq!(empty.outcomes.len(), KNOWN_AGENTS.len());
+    fixture.put(".gemini/antigravity-cli/settings.json", "{}");
+    assert_eq!(
+        fixture.probe("gemini", &http).outcomes[0].status,
+        ProbeStatus::Absent,
+        "an Antigravity-only ~/.gemini is not a Gemini CLI sign-in"
+    );
     fixture.put(".gemini/oauth_creds.json", "{");
     assert_eq!(
         fixture.probe("gemini", &http).diagnostics[0].code,

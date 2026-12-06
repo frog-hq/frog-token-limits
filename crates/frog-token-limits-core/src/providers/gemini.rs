@@ -20,7 +20,7 @@ pub fn probe(
     deadline: crate::Deadline,
 ) -> (Vec<AccountQuota>, Vec<ProviderDiagnostic>) {
     let now_ms = sample.at_ms;
-    let creds_path = env.home_dir.join(".gemini/oauth_creds.json");
+    let creds_path = env.home_dir.join(crate::GEMINI_OAUTH_CREDENTIALS);
     let raw = match crate::read_optional(&creds_path, "gemini") {
         Ok(Some(raw)) => raw,
         Ok(None) => return (vec![], vec![]),

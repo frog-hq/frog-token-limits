@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.3
+
+- Gemini counts as present only when `~/.gemini/oauth_creds.json` exists. A `~/.gemini` directory that only holds Antigravity files no longer reads as a failed Gemini probe.
+
 ## 0.2.2
 
 - A provider that answers with `unsupportedTier` only no longer keeps the previous cached accounts, so a plan that dropped its limits stops showing the old ones.
