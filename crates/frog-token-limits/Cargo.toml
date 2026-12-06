@@ -17,3 +17,6 @@ workspace = true
 [[bin]]
 name = "frog-token-limits"
 path = "src/main.rs"
+
+[dev-dependencies]
+tempfile.workspace = true

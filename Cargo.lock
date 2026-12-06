@@ -196,6 +196,7 @@ version = "0.2.0"
 dependencies = [
  "frog-token-limits-core",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 2,
+  "sampledAtMs": 1800000000000,
+  "outcomes": [
+    {"agent": "codex", "status": "ok", "observedAtMs": 1799999900000},
+    {"agent": "gemini", "status": "failed"},
+    {"agent": "agy", "status": "absent"}
+  ],
+  "accounts": [{
+    "agent": "codex",
+    "observedAtMs": 1799999900000,
+    "source": "session_log_cache",
+    "bottleneckUsedBps": 2500,
+    "nextResetAtMs": 1800000600000,
+    "lanes": [{
+      "id": "5h", "source": "session_log_cache", "observedAtMs": 1799999900000,
+      "windowSeconds": 18000, "resetsAtMs": 1799999990000, "alreadyReset": true
+    }, {
+      "id": "7d", "source": "session_log_cache", "observedAtMs": 1799999900000,
+      "windowSeconds": 604800, "resetsAtMs": 1800000600000, "usedBps": 2500
+    }]
+  }],
+  "diagnostics": [{"agent": "gemini", "code": "rate_limited", "retryAfterMs": 1800000060000}]
+}

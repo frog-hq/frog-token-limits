@@ -224,3 +224,19 @@ fn terminal_json(json: &str) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn terminal_controls_are_inert_in_both_output_modes() {
+        let label = "abc\u{009b}1\u{202e}x\n";
+        assert_eq!(super::terminal_safe(label), "abc1x");
+        let json = serde_json::json!(label).to_string();
+        let safe = super::terminal_json(&json);
+        assert!(!safe.contains(['\u{009b}', '\u{202e}']));
+        assert_eq!(
+            serde_json::from_str::<String>(&safe).ok().as_deref(),
+            Some(label)
+        );
+    }
+}

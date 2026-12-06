@@ -197,3 +197,16 @@ pub(crate) fn validated_base(raw: &str) -> Option<Url> {
     let url = Url::parse(raw.trim()).ok()?;
     (is_allowed_url(&url) && url.query().is_none() && url.fragment().is_none()).then_some(url)
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn retry_after_accepts_seconds_and_http_dates() {
+        assert_eq!(super::parse_retry_after(" 25"), Some(25));
+        assert_eq!(
+            super::parse_retry_after("Fri, 01 Jan 1999 00:00:00 GMT"),
+            Some(0)
+        );
+        assert_eq!(super::parse_retry_after("never"), None);
+    }
+}

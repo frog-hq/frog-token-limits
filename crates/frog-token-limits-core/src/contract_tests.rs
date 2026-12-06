@@ -445,3 +445,91 @@ fn debug_is_redacted_and_scopes_do_not_depend_on_oauth_tokens() {
     );
     assert_eq!(account_scope_hash("claude", "", Some(b"123")), None);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_descendant_holding_stdout_cannot_extend_the_deadline() {
+    use std::time::Instant;
+    let start = Instant::now();
+    let out = crate::subprocess::run_bounded(
+        Path::new("/bin/sh"),
+        &["-c", "sleep 10 & exit 0"],
+        &[],
+        None,
+        None,
+        Duration::from_millis(100),
+    )
+    .expect("trusted shell");
+    assert!(out.timed_out);
+    assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn one_budget_covers_sequential_requests() {
+    struct Slow {
+        budgets: Mutex<Vec<Duration>>,
+    }
+    impl HttpTransport for Slow {
+        fn send(&self, req: &HttpRequest) -> Result<HttpResponse, HttpError> {
+            let mut times = self.budgets.lock().expect("times");
+            times.push(req.timeout);
+            if times.len() == 1 {
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            Ok(response(200, &json!({})))
+        }
+    }
+    let f = Fixture::new();
+    f.put(
+        ".gemini/oauth_creds.json",
+        r#"{"access_token":"synthetic"}"#,
+    );
+    let slow = Slow {
+        budgets: Mutex::default(),
+    };
+    let _report = probe_live(&f.env, &slow, Some("gemini"), NOW, Duration::from_secs(1));
+    let budgets = slow.budgets.lock().expect("times");
+    assert_eq!(budgets.len(), 2);
+    assert!(budgets[0] - budgets[1] >= Duration::from_millis(50));
+}
+
+#[test]
+fn report_fixture_round_trips_and_projects_at_the_boundary() {
+    let wire: Value = serde_json::from_str(include_str!("../../../fixtures/report-v2.json"))
+        .expect("wire fixture");
+    let report: LimitsReport = serde_json::from_value(wire.clone()).expect("schema 2");
+    assert_eq!(
+        serde_json::to_value(report.projected_at(NOW)).expect("serialize"),
+        wire
+    );
+    let next = report.projected_at(NOW + 600_000);
+    assert_eq!(next.accounts[0].bottleneck_used_bps, None);
+    assert!(
+        next.accounts[0]
+            .lanes
+            .iter()
+            .all(|l| l.already_reset && l.used_bps.is_none())
+    );
+}
+
+#[test]
+fn long_lane_ids_are_stable_and_distinct() {
+    let account = providers::gemini::parse_retrieve_quota_response(
+        &serde_json::to_vec(
+            &json!({"buckets":[{"modelId":"新".repeat(40)},{"modelId":"新".repeat(41)}]}),
+        )
+        .expect("json"),
+        "",
+        None,
+        sample(),
+    )
+    .expect("models");
+    assert_ne!(account.lanes[0].id, account.lanes[1].id);
+    assert!(
+        account
+            .lanes
+            .iter()
+            .all(|l| l.id.is_ascii() && l.id.len() <= 32)
+    );
+    assert_eq!(account.clone().finalize(NOW), account);
+}
