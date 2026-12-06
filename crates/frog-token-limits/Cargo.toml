@@ -1,0 +1,19 @@
+[package]
+name = "frog-token-limits"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CLI probe for AI coding agent rate limits, quota windows, reset timers, and routing capacity"
+
+[dependencies]
+frog-token-limits-core = { path = "../frog-token-limits-core" }
+serde_json.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "frog-token-limits"
+path = "src/main.rs"

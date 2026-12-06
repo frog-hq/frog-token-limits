@@ -1,0 +1,23 @@
+[package]
+name = "frog-token-limits-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Read-only rate-limit, quota-window, reset-timer, and gateway probe engine for AI coding agents"
+
+[dependencies]
+base64.workspace = true
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+ureq.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

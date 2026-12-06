@@ -1,0 +1,25 @@
+{
+  "upstreams": [
+    {
+      "name": "CodexBar",
+      "repo": "https://github.com/steipete/CodexBar.git",
+      "last_reviewed_commit": "fb5adb1a53ef4e30bb6e76405c470d92de2103ac",
+      "watched_paths": [
+        "Sources/CodexBarCore/Providers/Claude",
+        "Sources/CodexBarCore/Providers/Codex",
+        "Sources/CodexBarCore/Providers/Antigravity",
+        "Sources/CodexBarCore/Providers/Gemini",
+        "Sources/CodexBarCore/Providers/Sub2API"
+      ]
+    },
+    {
+      "name": "quotio",
+      "repo": "https://github.com/nguyenphutrong/quotio.git",
+      "last_reviewed_commit": "3b797f023744ea6bd77127be34c22e7ab00b36b6",
+      "watched_paths": [
+        "src",
+        "Sources"
+      ]
+    }
+  ]
+}
