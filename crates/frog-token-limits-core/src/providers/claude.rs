@@ -1,10 +1,10 @@
-use std::{collections::BTreeSet, fs, path::Path, time::Duration};
+use std::{collections::BTreeSet, fs, path::Path};
 
 use serde_json::Value;
 
 use crate::{
     ProbeEnv,
-    http::{HttpError, HttpRequest, HttpTransport},
+    http::{HttpRequest, HttpTransport},
     model::{
         AccountQuota, DiagnosticCode, ProbeSource, ProviderDiagnostic, QuotaAmount, QuotaLane,
         account_scope_hash, dollars_to_micros, parse_timestamp_ms, percent_to_bps, slugify,
@@ -14,19 +14,19 @@ use crate::{
 
 const OAUTH_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 const OAUTH_BETA_HEADER: &str = "oauth-2025-04-20";
-const FALLBACK_CLI_VERSION: &str = "2.1.0";
 const FIVE_HOUR_SECONDS: u64 = 5 * 3_600;
 const SEVEN_DAY_SECONDS: u64 = 7 * 86_400;
 const MAX_RESET_GRANTS: usize = 200;
 const MAX_AVAILABLE_RESETS: u32 = 50;
 
-#[derive(Debug, Clone)]
+redacted_debug!(ClaudeCred);
+#[derive(Clone)]
 pub struct ClaudeCred {
     access_token: String,
-    expires_at_ms: Option<i64>,
+
     subscription_type: Option<String>,
     rate_limit_tier: Option<String>,
-    scopes: Vec<String>,
+
     identity_seed: String,
 }
 
@@ -34,9 +34,10 @@ pub struct ClaudeCred {
 pub fn probe(
     env: &ProbeEnv,
     transport: &dyn HttpTransport,
-    now_ms: i64,
-    timeout: Duration,
+    sample: crate::Sample<'_>,
+    deadline: crate::Deadline,
 ) -> (Vec<AccountQuota>, Vec<ProviderDiagnostic>) {
+    let now_ms = sample.at_ms;
     let mut accounts = Vec::new();
     let mut diagnostics = Vec::new();
 
@@ -45,14 +46,14 @@ pub fn probe(
         .map_or_else(|| env.home_dir.join(".claude"), std::path::PathBuf::from);
 
     if let Some(gw) = detect_settings_gateway(&claude_dir, env) {
-        match probe_gateway(&gw, transport, now_ms, timeout) {
+        match probe_gateway(&gw, transport, sample, deadline) {
             Ok(acc) => accounts.push(acc),
             Err(diag) => diagnostics.push(diag),
         }
     }
 
-    match load_claude_credentials(&claude_dir, now_ms) {
-        Ok(Some(cred)) => match fetch_oauth_usage(&cred, transport, now_ms, timeout) {
+    match load_claude_credentials(&claude_dir, env, now_ms, deadline) {
+        Ok(Some(cred)) => match fetch_oauth_usage(&cred, transport, sample, deadline) {
             Ok(acc) => accounts.push(acc),
             Err(diag) => diagnostics.push(diag),
         },
@@ -103,48 +104,21 @@ fn detect_settings_gateway(claude_dir: &Path, env: &ProbeEnv) -> Option<GatewayT
 
 fn load_claude_credentials(
     claude_dir: &Path,
+    env: &ProbeEnv,
     now_ms: i64,
+    deadline: crate::Deadline,
 ) -> Result<Option<ClaudeCred>, ProviderDiagnostic> {
     let cred_path = claude_dir.join(".credentials.json");
-    if let Ok(raw) = fs::read_to_string(&cred_path) {
-        return parse_credentials_json(&raw, now_ms);
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let security_bin = Path::new("/usr/bin/security");
-        if security_bin.exists() {
-            let out = crate::subprocess::run_bounded(
-                security_bin,
-                &[
-                    "find-generic-password",
-                    "-s",
-                    "Claude Code-credentials",
-                    "-w",
-                ],
-                &[],
-                None,
-                None,
-                Duration::from_millis(1_500),
-            );
-            if let Ok(res) = out {
-                if res.exit_code == Some(0) {
-                    if let Ok(raw) = String::from_utf8(res.stdout) {
-                        return parse_credentials_json(raw.trim(), now_ms);
-                    }
-                } else if res.exit_code == Some(36) {
-                    return Err(ProviderDiagnostic {
-                        agent: "claude".to_owned(),
-                        code: DiagnosticCode::KeychainLocked,
-                        retry_after_ms: None,
-                    });
-                }
-            }
+    if let Some(raw) = crate::read_optional(&cred_path, "claude")? {
+        parse_credentials_json(&raw, now_ms)
+    } else {
+        #[cfg(target_os = "macos")]
+        if env.allow_cli_subprocess {
+            return read_keychain(env, now_ms, deadline);
         }
+        let _ = (env, deadline);
+        Ok(None)
     }
-
-    let _ = now_ms;
-    Ok(None)
 }
 
 pub fn parse_credentials_json(
@@ -152,10 +126,16 @@ pub fn parse_credentials_json(
     now_ms: i64,
 ) -> Result<Option<ClaudeCred>, ProviderDiagnostic> {
     let Ok(json) = serde_json::from_str::<Value>(raw) else {
-        return Ok(None);
+        return Err(ProviderDiagnostic::new(
+            "claude",
+            DiagnosticCode::ParseFailed,
+        ));
     };
     let Some(oauth) = json.get("claudeAiOauth").and_then(Value::as_object) else {
-        return Ok(None);
+        return Err(ProviderDiagnostic::new(
+            "claude",
+            DiagnosticCode::ParseFailed,
+        ));
     };
     let Some(access_token) = oauth
         .get("accessToken")
@@ -163,7 +143,10 @@ pub fn parse_credentials_json(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
-        return Ok(None);
+        return Err(ProviderDiagnostic::new(
+            "claude",
+            DiagnosticCode::ParseFailed,
+        ));
     };
 
     let expires_at_ms = oauth.get("expiresAt").and_then(parse_timestamp_ms);
@@ -207,18 +190,16 @@ pub fn parse_credentials_json(
 
     let identity_seed = oauth
         .get("accountUuid")
-        .or_else(|| oauth.get("organizationUuid"))
-        .or_else(|| oauth.get("refreshToken"))
         .and_then(Value::as_str)
-        .unwrap_or(access_token)
+        .unwrap_or_default()
         .to_owned();
 
     Ok(Some(ClaudeCred {
         access_token: access_token.to_owned(),
-        expires_at_ms,
+
         subscription_type,
         rate_limit_tier,
-        scopes,
+
         identity_seed,
     }))
 }
@@ -226,11 +207,12 @@ pub fn parse_credentials_json(
 fn fetch_oauth_usage(
     cred: &ClaudeCred,
     transport: &dyn HttpTransport,
-    now_ms: i64,
-    timeout: Duration,
+    sample: crate::Sample<'_>,
+    deadline: crate::Deadline,
 ) -> Result<AccountQuota, ProviderDiagnostic> {
-    let _ = (cred.expires_at_ms, &cred.scopes);
-    let mut headers = vec![
+    let now_ms = sample.at_ms;
+
+    let headers = vec![
         (
             "Authorization".to_owned(),
             format!("Bearer {}", cred.access_token),
@@ -240,53 +222,30 @@ fn fetch_oauth_usage(
         ("anthropic-beta".to_owned(), OAUTH_BETA_HEADER.to_owned()),
         (
             "User-Agent".to_owned(),
-            format!("claude-cli/{FALLBACK_CLI_VERSION} (external, cli)"),
+            concat!("frog-token-limits/", env!("CARGO_PKG_VERSION")).to_owned(),
         ),
     ];
 
-    let first = transport.send(&HttpRequest {
-        method: "GET".to_owned(),
-        url: format!("{OAUTH_USAGE_URL}?cedar_ember=1"),
-        headers: headers.clone(),
-        body: None,
-        timeout,
-    });
-
-    let resp = match first {
-        Ok(r) if r.status == 400 || (r.status == 403 && !body_mentions_profile_scope(&r.body)) => {
-            if let Some((_, ua)) = headers.iter_mut().find(|(k, _)| k == "User-Agent") {
-                *ua = format!("claude-code/{FALLBACK_CLI_VERSION}");
-            }
-            transport
-                .send(&HttpRequest {
-                    method: "GET".to_owned(),
-                    url: OAUTH_USAGE_URL.to_owned(),
-                    headers,
-                    body: None,
-                    timeout,
-                })
-                .map_err(|err| map_http_err(&err))?
-        }
-        Ok(r) => r,
-        Err(err) => return Err(map_http_err(&err)),
-    };
-
+    let resp = transport
+        .send(&HttpRequest {
+            method: "GET".to_owned(),
+            url: format!("{OAUTH_USAGE_URL}?cedar_ember=1"),
+            headers,
+            body: None,
+            timeout: deadline.remaining(),
+        })
+        .map_err(|err| err.diagnostic("claude"))?;
     match resp.status {
         200 => parse_oauth_usage_response(
             &resp.body,
             &cred.identity_seed,
             cred.subscription_type.as_deref(),
             cred.rate_limit_tier.as_deref(),
-            now_ms,
+            sample,
         )
         .ok_or(ProviderDiagnostic {
             agent: "claude".to_owned(),
             code: DiagnosticCode::ParseFailed,
-            retry_after_ms: None,
-        }),
-        401 => Err(ProviderDiagnostic {
-            agent: "claude".to_owned(),
-            code: DiagnosticCode::CredentialsExpired,
             retry_after_ms: None,
         }),
         403 if body_mentions_profile_scope(&resp.body) => Err(ProviderDiagnostic {
@@ -294,35 +253,12 @@ fn fetch_oauth_usage(
             code: DiagnosticCode::MissingProfileScope,
             retry_after_ms: None,
         }),
-        429 => Err(ProviderDiagnostic {
-            agent: "claude".to_owned(),
-            code: DiagnosticCode::RateLimited,
-            retry_after_ms: resp
-                .retry_after_seconds
-                .and_then(|s| i64::try_from(s).ok())
-                .map(|s| now_ms + s * 1_000),
-        }),
-        _ => Err(ProviderDiagnostic {
-            agent: "claude".to_owned(),
-            code: DiagnosticCode::GatewayUnreachable,
-            retry_after_ms: None,
-        }),
+        _ => Err(resp.diagnostic("claude", now_ms)),
     }
 }
 
 fn body_mentions_profile_scope(body: &[u8]) -> bool {
     std::str::from_utf8(body).is_ok_and(|s| s.contains("user:profile"))
-}
-
-fn map_http_err(err: &HttpError) -> ProviderDiagnostic {
-    ProviderDiagnostic {
-        agent: "claude".to_owned(),
-        code: match err {
-            HttpError::Timeout => DiagnosticCode::ProbeTimeout,
-            _ => DiagnosticCode::GatewayUnreachable,
-        },
-        retry_after_ms: None,
-    }
 }
 
 #[must_use]
@@ -331,16 +267,20 @@ pub fn parse_oauth_usage_response(
     identity_seed: &str,
     subscription_type: Option<&str>,
     rate_limit_tier: Option<&str>,
-    now_ms: i64,
+    sample: crate::Sample<'_>,
 ) -> Option<AccountQuota> {
+    let now_ms = sample.at_ms;
     let json: Value = serde_json::from_slice(body).ok()?;
     let obj = json.as_object()?;
 
     let mut lanes = Vec::new();
-    if let Some(lane) = decode_flat_window(obj.get("five_hour"), "5h", None, FIVE_HOUR_SECONDS) {
+    if let Some(lane) =
+        decode_flat_window(now_ms, obj.get("five_hour"), "5h", None, FIVE_HOUR_SECONDS)
+    {
         lanes.push(lane);
     }
     if let Some(lane) = decode_flat_window(
+        now_ms,
         obj.get("seven_day")
             .or_else(|| obj.get("seven_day_oauth_apps")),
         "7d",
@@ -419,6 +359,7 @@ pub fn parse_oauth_usage_response(
     ] {
         if !seen_scoped_slugs.contains(slug)
             && let Some(lane) = decode_flat_window(
+                now_ms,
                 obj.get(key),
                 &format!("scoped:{slug}"),
                 Some(label),
@@ -436,6 +377,7 @@ pub fn parse_oauth_usage_response(
         "seven_day_cowork",
     ] {
         if let Some(lane) = decode_flat_window(
+            now_ms,
             obj.get(routine_key),
             "scoped:routines",
             Some("Routines"),
@@ -471,14 +413,14 @@ pub fn parse_oauth_usage_response(
                 reset_interval: None,
                 id: "extra_usage".to_owned(),
                 scope: Some("Extra".to_owned()),
-                window_seconds: Some(30 * 86_400),
+                window_seconds: crate::model::calendar_month_seconds(now_ms),
                 used_bps: util_bps.or_else(|| percent_to_bps((u_usd / l_usd) * 100.0)),
                 resets_at_ms: None,
                 already_reset: false,
                 amount: Some(QuotaAmount {
                     used_micros: dollars_to_micros(u_usd),
                     limit_micros: dollars_to_micros(l_usd),
-                    remaining_micros: dollars_to_micros((l_usd - u_usd).max(0.0)),
+                    remaining_micros: dollars_to_micros(l_usd - u_usd),
                     currency,
                 }),
             });
@@ -496,7 +438,7 @@ pub fn parse_oauth_usage_response(
             observed_at_ms: now_ms,
             expires_at_ms: None,
             agent: "claude".to_owned(),
-            account_scope: account_scope_hash("claude", identity_seed),
+            account_scope: account_scope_hash("claude", identity_seed, sample.salt),
             plan,
             via: None,
             source: ProbeSource::OauthApi,
@@ -510,6 +452,7 @@ pub fn parse_oauth_usage_response(
 }
 
 fn decode_flat_window(
+    now_ms: i64,
     val: Option<&Value>,
     id: &str,
     scope: Option<&str>,
@@ -520,9 +463,9 @@ fn decode_flat_window(
     let used_bps = percent_to_bps(utilization)?;
     let resets_at_ms = obj.get("resets_at").and_then(parse_timestamp_ms);
     Some(QuotaLane {
-                observed_at_ms: now_ms,
-                source: ProbeSource::OauthApi,
-                reset_interval: None,
+        observed_at_ms: now_ms,
+        source: ProbeSource::OauthApi,
+        reset_interval: None,
         id: id.to_owned(),
         scope: scope.map(str::to_owned),
         window_seconds: Some(window_seconds),
@@ -612,5 +555,58 @@ fn infer_claude_plan(
         Some("Enterprise".to_owned())
     } else {
         None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn read_keychain(
+    env: &ProbeEnv,
+    now_ms: i64,
+    deadline: crate::Deadline,
+) -> Result<Option<ClaudeCred>, ProviderDiagnostic> {
+    // Apply the process-wide Security.framework UI switch only inside this short-lived child.
+    const SCRIPT: &str = r"
+        ObjC.import('Security');
+        ObjC.import('stdlib');
+        if ($.SecKeychainSetUserInteractionAllowed(false) !== 0) $.exit(2);
+        var query = $.NSMutableDictionary.alloc.init;
+        query.setObjectForKey($.kSecClassGenericPassword, $.kSecClass);
+        query.setObjectForKey($('Claude Code-credentials'), $.kSecAttrService);
+        query.setObjectForKey($.NSNumber.numberWithBool(true), $.kSecReturnData);
+        var result = Ref();
+        var status = $.SecItemCopyMatching(query, result);
+        if (status === -25300) $.exit(44);
+        if (status === -25308 || status === -25293) $.exit(36);
+        if (status !== 0) $.exit(2);
+        ObjC.unwrap($.NSString.alloc.initWithDataEncoding(result[0], $.NSUTF8StringEncoding));
+    ";
+    let out = crate::subprocess::run_bounded(
+        Path::new("/usr/bin/osascript"),
+        &["-l", "JavaScript", "-e", SCRIPT],
+        &[("HOME", env.home_dir.as_os_str())],
+        None,
+        None,
+        deadline.remaining(),
+    )
+    .map_err(|_| ProviderDiagnostic::new("claude", DiagnosticCode::ReadFailed))?;
+    match (out.timed_out, out.exit_code) {
+        (true, _) => Err(ProviderDiagnostic::new(
+            "claude",
+            DiagnosticCode::ProbeTimeout,
+        )),
+        (_, Some(0)) => parse_credentials_json(
+            std::str::from_utf8(&out.stdout)
+                .map_err(|_| ProviderDiagnostic::new("claude", DiagnosticCode::ParseFailed))?,
+            now_ms,
+        ),
+        (_, Some(44)) => Ok(None),
+        (_, Some(36)) => Err(ProviderDiagnostic::new(
+            "claude",
+            DiagnosticCode::KeychainLocked,
+        )),
+        _ => Err(ProviderDiagnostic::new(
+            "claude",
+            DiagnosticCode::ReadFailed,
+        )),
     }
 }

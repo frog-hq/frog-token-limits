@@ -1,11 +1,12 @@
-use std::{io::Read as _, net::IpAddr, time::Duration};
+use std::{io::Read as _, time::Duration};
 
 use base64::Engine as _;
 use url::Url;
 
 pub const MAX_RESPONSE_BYTES: usize = 512 * 1024;
 
-#[derive(Debug, Clone)]
+redacted_debug!(HttpRequest);
+#[derive(Clone)]
 pub struct HttpRequest {
     pub method: String,
     pub url: String,
@@ -14,7 +15,8 @@ pub struct HttpRequest {
     pub timeout: Duration,
 }
 
-#[derive(Debug, Clone)]
+redacted_debug!(HttpResponse);
+#[derive(Clone)]
 pub struct HttpResponse {
     pub status: u16,
     pub retry_after_seconds: Option<u64>,
@@ -23,6 +25,7 @@ pub struct HttpResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HttpError {
+    Cache,
     InvalidUrl,
     InsecureOrigin,
     Timeout,
@@ -81,7 +84,7 @@ impl HttpTransport for UreqTransport {
             .headers()
             .get("retry-after")
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<u64>().ok());
+            .and_then(parse_retry_after);
 
         let mut body = Vec::new();
         let mut reader = resp
@@ -110,26 +113,17 @@ pub fn is_allowed_url(url: &Url) -> bool {
     }
     match url.scheme() {
         "https" => url.host_str().is_some(),
-        "http" => is_private_or_loopback_host(url),
+        "http" => is_loopback_host(url),
         _ => false,
     }
 }
 
-fn is_private_or_loopback_host(url: &Url) -> bool {
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    let trimmed = host.trim_start_matches('[').trim_end_matches(']');
-    if trimmed.eq_ignore_ascii_case("localhost") || trimmed.to_ascii_lowercase().ends_with(".local")
-    {
-        return true;
-    }
-    let Ok(ip) = trimmed.parse::<IpAddr>() else {
-        return false;
-    };
-    match ip {
-        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
-        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local(),
+fn is_loopback_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(name)) => name == "localhost",
+        None => false,
     }
 }
 
@@ -144,4 +138,52 @@ pub fn decode_jwt_claims(token: &str) -> Option<serde_json::Value> {
         .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(payload))
         .ok()?;
     serde_json::from_slice(&bytes).ok()
+}
+
+fn parse_retry_after(s: &str) -> Option<u64> {
+    s.trim().parse().ok().or_else(|| {
+        let date = httpdate::parse_http_date(s).ok()?;
+        let delay = date
+            .duration_since(std::time::SystemTime::now())
+            .unwrap_or_default();
+        Some(delay.as_secs() + u64::from(delay.subsec_nanos() > 0))
+    })
+}
+
+impl HttpResponse {
+    pub(crate) fn diagnostic(&self, agent: &str, now_ms: i64) -> crate::ProviderDiagnostic {
+        use crate::DiagnosticCode as D;
+        let code = match self.status {
+            401 => D::CredentialsExpired,
+            403 => D::AccessDenied,
+            429 => D::RateLimited,
+            200 => D::ParseFailed,
+            _ => D::GatewayUnreachable,
+        };
+        let mut diag = crate::ProviderDiagnostic::new(agent, code);
+        let seconds = self
+            .retry_after_seconds
+            .or((self.status == 429).then_some(60));
+        diag.retry_after_ms = seconds.map(|s| {
+            now_ms.saturating_add(i64::try_from(s.saturating_mul(1000)).unwrap_or(i64::MAX))
+        });
+        diag
+    }
+}
+impl HttpError {
+    pub(crate) fn diagnostic(&self, agent: &str) -> crate::ProviderDiagnostic {
+        crate::ProviderDiagnostic::new(
+            agent,
+            match self {
+                Self::Timeout => crate::DiagnosticCode::ProbeTimeout,
+                Self::Cache => crate::DiagnosticCode::CacheError,
+                _ => crate::DiagnosticCode::GatewayUnreachable,
+            },
+        )
+    }
+}
+
+pub(crate) fn validated_base(raw: &str) -> Option<Url> {
+    let url = Url::parse(raw.trim()).ok()?;
+    (is_allowed_url(&url) && url.query().is_none() && url.fragment().is_none()).then_some(url)
 }

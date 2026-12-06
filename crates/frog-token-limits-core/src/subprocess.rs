@@ -1,56 +1,56 @@
 use std::{
     ffi::OsStr,
-    io::{Read as _, Write as _},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
-pub const MAX_SUBPROCESS_BYTES: usize = 1024 * 1024;
-
-#[derive(Debug, Clone)]
 pub struct CommandOutput {
     pub exit_code: Option<i32>,
     pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
     pub timed_out: bool,
 }
+redacted_debug!(CommandOutput);
 
-#[must_use]
-pub fn find_in_path(binary_name: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
-    let raw_path = path_env?;
-    for dir in std::env::split_paths(raw_path) {
-        if dir.as_os_str().is_empty() || !dir.is_absolute() {
-            continue;
-        }
-        let candidate = dir.join(binary_name);
-        if is_executable(&candidate) {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
-#[must_use]
-pub fn is_executable(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
+pub fn private_tempdir() -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        meta.permissions().mode() & 0o111 != 0
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
     }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    builder.prefix("frog-limits-").tempdir()
 }
 
+pub fn find_in_path(name: &str, path: Option<&OsStr>) -> Option<PathBuf> {
+    std::env::split_paths(path?)
+        .map(|p| p.join(name))
+        .find(|p| is_executable(p))
+}
+
+#[cfg(unix)]
+pub fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let uid = rustix::process::geteuid().as_raw();
+    let trusted = |path: &Path| {
+        path.ancestors().all(|p| {
+            p.metadata()
+                .is_ok_and(|m| (m.uid() == 0 || m.uid() == uid) && m.mode() & 0o022 == 0)
+        })
+    };
+    path.is_absolute()
+        && trusted(path)
+        && path.canonicalize().is_ok_and(|p| trusted(&p))
+        && path
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+pub fn is_executable(_: &Path) -> bool {
+    false
+}
+
+#[cfg(unix)]
 pub fn run_bounded(
     binary: &Path,
     args: &[&str],
@@ -58,82 +58,106 @@ pub fn run_bounded(
     cwd: Option<&Path>,
     stdin_bytes: Option<&[u8]>,
     timeout: Duration,
-) -> Result<CommandOutput, String> {
-    let mut cmd = Command::new(binary);
-    cmd.args(args)
+) -> std::io::Result<CommandOutput> {
+    use rustix::{
+        fs::{OFlags, fcntl_setfl},
+        process::{Pid, Signal, kill_process_group},
+    };
+    use std::{
+        io::{self, Read as _, Write as _},
+        os::unix::process::CommandExt as _,
+        process::{Command, Stdio},
+        time::Instant,
+    };
+    let end = Instant::now() + timeout;
+    if timeout.is_zero() || !is_executable(binary) {
+        return Err(io::Error::other(
+            "executable unavailable or deadline elapsed",
+        ));
+    }
+    let private_dir = private_tempdir()?;
+    let mut command = Command::new(binary);
+    command
+        .args(args)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .envs(envs.iter().copied())
+        .process_group(0)
+        .current_dir(cwd.unwrap_or(private_dir.path()))
         .stdin(if stdin_bytes.is_some() {
             Stdio::piped()
         } else {
             Stdio::null()
         })
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
-    }
-    for (k, v) in envs {
-        cmd.env(k, v);
-    }
-
-    let mut child = cmd.spawn().map_err(|err| err.to_string())?;
-    if let Some(input) = stdin_bytes
-        && let Some(mut stdin) = child.stdin.take()
-    {
-        let payload = input.to_vec();
-        thread::spawn(move || {
-            let _ = stdin.write_all(&payload);
-            let _ = stdin.flush();
+        .stderr(Stdio::null());
+    let mut child = command.spawn()?;
+    let group = Pid::from_child(&child);
+    let result = (|| {
+        if let (Some(input), Some(mut pipe)) = (stdin_bytes, child.stdin.take()) {
+            // Only the small fixed initialization batch is written.
+            fcntl_setfl(&pipe, OFlags::NONBLOCK)?;
+            pipe.write_all(input)?;
+        }
+        let mut pipe = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("missing stdout"))?;
+        fcntl_setfl(&pipe, OFlags::NONBLOCK)?;
+        let mut stdout = Vec::new();
+        let mut buf = [0u8; 8192];
+        let mut status = None;
+        loop {
+            if Instant::now() >= end {
+                return Ok(CommandOutput {
+                    exit_code: None,
+                    stdout,
+                    timed_out: true,
+                });
+            }
+            match pipe.read(&mut buf) {
+                Ok(0) if status.is_some() => break,
+                Ok(n) if n > 0 => {
+                    if stdout.len() + n > 1024 * 1024 {
+                        return Err(io::Error::other("output exceeds limit"));
+                    }
+                    stdout.extend_from_slice(&buf[..n]);
+                    continue;
+                }
+                Err(e) if e.kind() != io::ErrorKind::WouldBlock => return Err(e),
+                _ => {}
+            }
+            if status.is_none() {
+                status = child.try_wait()?;
+            }
+            std::thread::sleep(
+                Duration::from_millis(4).min(end.saturating_duration_since(Instant::now())),
+            );
+        }
+        Ok(CommandOutput {
+            exit_code: status.and_then(|s| s.code()),
+            stdout,
+            timed_out: false,
+        })
+    })();
+    let _ = kill_process_group(group, Signal::KILL);
+    // Reap without holding up the caller on a process stuck in kernel I/O.
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        std::thread::spawn(move || {
+            let _ = child.wait();
         });
     }
+    result
+}
 
-    let stdout_handle = child.stdout.take().map(|out| {
-        thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = out.take(MAX_SUBPROCESS_BYTES as u64).read_to_end(&mut buf);
-            buf
-        })
-    });
-    let stderr_handle = child.stderr.take().map(|err_pipe| {
-        thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = err_pipe.take(65_536).read_to_end(&mut buf);
-            buf
-        })
-    });
-
-    let deadline = Instant::now() + timeout;
-    let mut timed_out = false;
-    let exit_code = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status.code(),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    timed_out = true;
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-        }
-    };
-
-    let stdout = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-
-    Ok(CommandOutput {
-        exit_code,
-        stdout,
-        stderr,
-        timed_out,
-    })
+#[cfg(not(unix))]
+pub fn run_bounded(
+    _: &Path,
+    _: &[&str],
+    _: &[(&str, &OsStr)],
+    _: Option<&Path>,
+    _: Option<&[u8]>,
+    _: Duration,
+) -> std::io::Result<CommandOutput> {
+    Err(std::io::Error::other("CLI subprocesses require Unix"))
 }

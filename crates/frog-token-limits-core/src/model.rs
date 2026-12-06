@@ -93,8 +93,6 @@ impl QuotaLane {
         }
         next
     }
-
-
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,7 +176,11 @@ pub struct AgentOutcome {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ProbeStatus { Ok, Failed, Absent }
+pub enum ProbeStatus {
+    Ok,
+    Failed,
+    Absent,
+}
 
 impl LimitsReport {
     #[must_use]
@@ -226,14 +228,19 @@ impl LimitsReport {
         copy.normalize_at(now_ms);
         copy
     }
-
 }
 
 #[must_use]
 pub fn account_scope_hash(agent: &str, identity: &str, salt: Option<&[u8]>) -> Option<String> {
     use hmac::{Hmac, KeyInit, Mac};
-    if identity.trim().is_empty() { return None; }
-    let input = format!("frog-token-limits:scope:v1:{}:{}", agent.trim().to_ascii_lowercase(), identity.trim());
+    if identity.trim().is_empty() {
+        return None;
+    }
+    let input = format!(
+        "frog-token-limits:scope:v1:{}:{}",
+        agent.trim().to_ascii_lowercase(),
+        identity.trim()
+    );
     let digest = if let Some(key) = salt {
         let mut mac = Hmac::<Sha256>::new_from_slice(key).ok()?;
         mac.update(input.as_bytes());
@@ -241,11 +248,15 @@ pub fn account_scope_hash(agent: &str, identity: &str, salt: Option<&[u8]>) -> O
     } else {
         Sha256::digest(input.as_bytes())
     };
-    let mut hex = String::with_capacity(32);
-    for byte in &digest[..16] {
+    Some(hex(&digest[..16]))
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
         let _ = write!(hex, "{byte:02x}");
     }
-    Some(hex)
+    hex
 }
 
 #[must_use]
@@ -357,6 +368,18 @@ pub fn slugify(raw: &str) -> String {
 
 impl ProviderDiagnostic {
     pub(crate) fn new(agent: &str, code: DiagnosticCode) -> Self {
-        Self { agent: agent.to_owned(), code, retry_after_ms: None }
+        Self {
+            agent: agent.to_owned(),
+            code,
+            retry_after_ms: None,
+        }
     }
+}
+
+pub(crate) fn calendar_month_seconds(now_ms: i64) -> Option<u64> {
+    let date = Timestamp::from_millisecond(now_ms)
+        .ok()?
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .date();
+    Some(u64::try_from(date.days_in_month()).ok()? * 86_400)
 }

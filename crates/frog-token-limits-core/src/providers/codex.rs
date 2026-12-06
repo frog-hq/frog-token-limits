@@ -2,7 +2,6 @@ use std::{
     fs,
     io::{Read as _, Seek as _, SeekFrom},
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 use serde_json::Value;
@@ -22,21 +21,22 @@ const DEFAULT_WHAM_BASE: &str = "https://chatgpt.com/backend-api";
 const EIGHT_DAYS_MS: i64 = 8 * 86_400_000;
 const TAIL_BYTES: u64 = 131_072;
 
-#[derive(Debug, Clone)]
+redacted_debug!(CodexAuth);
+#[derive(Clone)]
 pub struct CodexAuth {
     access_token: String,
     account_id: Option<String>,
     plan_hint: Option<String>,
-    identity_seed: String,
 }
 
 #[must_use]
 pub fn probe(
     env: &ProbeEnv,
     transport: &dyn HttpTransport,
-    now_ms: i64,
-    timeout: Duration,
+    sample: crate::Sample<'_>,
+    deadline: crate::Deadline,
 ) -> (Vec<AccountQuota>, Vec<ProviderDiagnostic>) {
+    let now_ms = sample.at_ms;
     let mut accounts = Vec::new();
     let mut diagnostics = Vec::new();
 
@@ -56,81 +56,85 @@ pub fn probe(
                 token: tok,
             },
             transport,
-            now_ms,
-            timeout,
+            sample,
+            deadline,
         ) {
             Ok(acc) => accounts.push(acc),
             Err(diag) => diagnostics.push(diag),
         }
     }
 
-    let wham_base =
-        read_chatgpt_base_url(&codex_home).unwrap_or_else(|| DEFAULT_WHAM_BASE.to_owned());
-
-    let mut live_quota: Option<AccountQuota> = None;
-    let mut auth_diag: Option<ProviderDiagnostic> = None;
-
-    match load_codex_auth(&codex_home, now_ms) {
-        Ok(Some(auth)) => match fetch_wham_usage(&auth, &wham_base, transport, now_ms, timeout) {
-            Ok(acc) => live_quota = Some(acc),
-            Err(diag) => auth_diag = Some(diag),
-        },
-        Ok(None) => {}
-        Err(diag) => auth_diag = Some(diag),
+    let base = read_chatgpt_base_url(&codex_home);
+    let auth = load_codex_auth(&codex_home, now_ms);
+    let mut live = None;
+    let mut allow_rpc = base.is_ok();
+    match (auth, base) {
+        (Ok(Some(auth)), Ok(base)) => {
+            match fetch_wham_usage(&auth, &base, transport, sample, deadline) {
+                Ok(acc) => live = Some(acc),
+                Err(diag) => {
+                    allow_rpc = diag.retry_after_ms.is_none();
+                    diagnostics.push(diag);
+                }
+            }
+        }
+        (Err(diag), _) | (_, Err(diag)) => diagnostics.push(diag),
+        _ => {}
     }
-
-    if live_quota.is_none()
+    if live.is_none()
+        && allow_rpc
         && env.allow_cli_subprocess
+        && !deadline.remaining().is_zero()
         && let Some(bin) = find_in_path("codex", env.path_os())
     {
-        let rpc_timeout = timeout.min(Duration::from_millis(3_500));
-        if let Some(acc) = probe_app_server_rpc(&bin, &codex_home, env, now_ms, rpc_timeout) {
-            live_quota = Some(acc);
-            auth_diag = None;
+        match probe_app_server_rpc(&bin, &codex_home, env, sample, deadline) {
+            Ok(acc) => live = Some(acc),
+            Err(diag) => diagnostics.push(diag),
         }
     }
-
-    if let Some(acc) = live_quota {
-        accounts.push(acc);
-    } else if let Some(cached) = read_latest_session_rate_limits(&codex_home, now_ms) {
-        accounts.push(cached);
-    } else if let Some(diag) = auth_diag {
-        diagnostics.push(diag);
+    if live.is_none() && !deadline.remaining().is_zero() {
+        live = read_latest_session_rate_limits(&codex_home, sample, deadline);
     }
-
+    accounts.extend(live);
     (accounts, diagnostics)
 }
 
-fn read_chatgpt_base_url(codex_home: &Path) -> Option<String> {
-    let raw = fs::read_to_string(codex_home.join("config.toml")).ok()?;
-    for line in raw.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with('#') || trimmed.is_empty() {
-            continue;
-        }
-        let without_comment = trimmed.split('#').next().unwrap_or(trimmed).trim();
-        let Some((key, val)) = without_comment.split_once('=') else {
-            continue;
-        };
-        if key.trim() == "chatgpt_base_url" {
-            let unquoted = val
-                .trim()
-                .trim_matches('"')
-                .trim_matches('\'')
-                .trim_end_matches('/');
-            if !unquoted.is_empty() {
-                return Some(unquoted.to_owned());
-            }
-        }
-    }
-    None
+fn read_chatgpt_base_url(home: &Path) -> Result<String, ProviderDiagnostic> {
+    let invalid = || ProviderDiagnostic::new("codex", DiagnosticCode::ParseFailed);
+    let Some(raw) = crate::read_optional(&home.join("config.toml"), "codex")? else {
+        return Ok(DEFAULT_WHAM_BASE.to_owned());
+    };
+    let config: toml::Table = toml::from_str(&raw).map_err(|_| invalid())?;
+    let profile = config
+        .get("profile")
+        .map(|p| p.as_str().ok_or_else(invalid))
+        .transpose()?;
+    let active = profile
+        .map(|name| {
+            config
+                .get("profiles")
+                .and_then(|p| p.get(name))
+                .and_then(toml::Value::as_table)
+                .ok_or_else(invalid)
+        })
+        .transpose()?;
+    let value = active
+        .and_then(|p| p.get("chatgpt_base_url"))
+        .or_else(|| config.get("chatgpt_base_url"));
+    let Some(value) = value else {
+        return Ok(DEFAULT_WHAM_BASE.to_owned());
+    };
+    let url = crate::http::validated_base(value.as_str().ok_or_else(invalid)?)
+        .filter(|u| u.scheme() == "https")
+        .ok_or_else(invalid)?;
+    Ok(url.as_str().trim_end_matches('/').to_owned())
 }
 
 fn load_codex_auth(
     codex_home: &Path,
     now_ms: i64,
 ) -> Result<Option<CodexAuth>, ProviderDiagnostic> {
-    let Ok(raw) = fs::read_to_string(codex_home.join("auth.json")) else {
+    let Some(raw) = crate::read_optional(&codex_home.join("auth.json"), "codex")? else {
         return Ok(None);
     };
     parse_codex_auth_json(&raw, now_ms)
@@ -141,7 +145,10 @@ pub fn parse_codex_auth_json(
     now_ms: i64,
 ) -> Result<Option<CodexAuth>, ProviderDiagnostic> {
     let Ok(json) = serde_json::from_str::<Value>(raw) else {
-        return Ok(None);
+        return Err(ProviderDiagnostic::new(
+            "codex",
+            DiagnosticCode::ParseFailed,
+        ));
     };
     let tokens = json.get("tokens").and_then(Value::as_object);
     let access_token = tokens
@@ -151,7 +158,10 @@ pub fn parse_codex_auth_json(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let Some(token) = access_token else {
-        return Ok(None);
+        return Err(ProviderDiagnostic::new(
+            "codex",
+            DiagnosticCode::ParseFailed,
+        ));
     };
 
     let claims = decode_jwt_claims(token);
@@ -192,22 +202,10 @@ pub fn parse_codex_auth_json(
         .and_then(|a| a.get("chatgpt_plan_type"))
         .and_then(Value::as_str)
         .map(normalize_codex_plan);
-    let sub_seed = account_id
-        .clone()
-        .or_else(|| {
-            claims
-                .as_ref()
-                .and_then(|c| c.get("sub"))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| token.to_owned());
-
     Ok(Some(CodexAuth {
         access_token: token.to_owned(),
         account_id,
         plan_hint,
-        identity_seed: sub_seed,
     }))
 }
 
@@ -215,9 +213,10 @@ fn fetch_wham_usage(
     auth: &CodexAuth,
     wham_base: &str,
     transport: &dyn HttpTransport,
-    now_ms: i64,
-    timeout: Duration,
+    sample: crate::Sample<'_>,
+    deadline: crate::Deadline,
 ) -> Result<AccountQuota, ProviderDiagnostic> {
+    let now_ms = sample.at_ms;
     let url = format!("{}/wham/usage", wham_base.trim_end_matches('/'));
     let mut headers = vec![
         (
@@ -236,7 +235,7 @@ fn fetch_wham_usage(
             url,
             headers,
             body: None,
-            timeout,
+            timeout: deadline.remaining(),
         })
         .map_err(|err| ProviderDiagnostic {
             agent: "codex".to_owned(),
@@ -250,34 +249,17 @@ fn fetch_wham_usage(
     match resp.status {
         200 => parse_wham_usage_response(
             &resp.body,
-            &auth.identity_seed,
+            auth.account_id.as_deref().unwrap_or_default(),
             auth.plan_hint.as_deref(),
             ProbeSource::OauthApi,
-            now_ms,
+            sample,
         )
         .ok_or(ProviderDiagnostic {
             agent: "codex".to_owned(),
             code: DiagnosticCode::ParseFailed,
             retry_after_ms: None,
         }),
-        401 | 403 => Err(ProviderDiagnostic {
-            agent: "codex".to_owned(),
-            code: DiagnosticCode::CredentialsExpired,
-            retry_after_ms: None,
-        }),
-        429 => Err(ProviderDiagnostic {
-            agent: "codex".to_owned(),
-            code: DiagnosticCode::RateLimited,
-            retry_after_ms: resp
-                .retry_after_seconds
-                .and_then(|s| i64::try_from(s).ok())
-                .map(|s| now_ms + s * 1_000),
-        }),
-        _ => Err(ProviderDiagnostic {
-            agent: "codex".to_owned(),
-            code: DiagnosticCode::GatewayUnreachable,
-            retry_after_ms: None,
-        }),
+        _ => Err(resp.diagnostic("codex", now_ms)),
     }
 }
 
@@ -287,8 +269,9 @@ pub fn parse_wham_usage_response(
     fallback_identity: &str,
     fallback_plan: Option<&str>,
     source: ProbeSource,
-    now_ms: i64,
+    sample: crate::Sample<'_>,
 ) -> Option<AccountQuota> {
+    let now_ms = sample.at_ms;
     let json: Value = serde_json::from_slice(body).ok()?;
     let obj = json.as_object()?;
 
@@ -309,10 +292,18 @@ pub fn parse_wham_usage_response(
 
     let mut lanes = Vec::new();
     if let Some(rl) = obj.get("rate_limit").and_then(Value::as_object) {
-        if let Some(lane) = decode_wham_window(rl.get("primary_window"), "primary", None) {
+        if let Some(lane) =
+            decode_wham_window(now_ms, source, rl.get("primary_window"), "primary", None)
+        {
             lanes.push(lane);
         }
-        if let Some(lane) = decode_wham_window(rl.get("secondary_window"), "secondary", None) {
+        if let Some(lane) = decode_wham_window(
+            now_ms,
+            source,
+            rl.get("secondary_window"),
+            "secondary",
+            None,
+        ) {
             lanes.push(lane);
         }
     }
@@ -337,6 +328,8 @@ pub fn parse_wham_usage_response(
                 .and_then(Value::as_object)
                 .unwrap_or(item);
             if let Some(lane) = decode_wham_window(
+                now_ms,
+                source,
                 nested.get("primary_window"),
                 &format!("extra:{slug}-primary"),
                 Some(&scope_label),
@@ -344,6 +337,8 @@ pub fn parse_wham_usage_response(
                 lanes.push(lane);
             }
             if let Some(lane) = decode_wham_window(
+                now_ms,
+                source,
                 nested.get("secondary_window"),
                 &format!("extra:{slug}-secondary"),
                 Some(&scope_label),
@@ -366,7 +361,7 @@ pub fn parse_wham_usage_response(
         {
             lanes.push(QuotaLane {
                 observed_at_ms: now_ms,
-                source: ProbeSource::OauthApi,
+                source,
                 reset_interval: None,
                 id: "credits".to_owned(),
                 scope: Some("Credits".to_owned()),
@@ -393,7 +388,7 @@ pub fn parse_wham_usage_response(
             observed_at_ms: now_ms,
             expires_at_ms: None,
             agent: "codex".to_owned(),
-            account_scope: account_scope_hash("codex", identity),
+            account_scope: account_scope_hash("codex", identity, sample.salt),
             plan,
             via: None,
             source,
@@ -407,6 +402,8 @@ pub fn parse_wham_usage_response(
 }
 
 fn decode_wham_window(
+    now_ms: i64,
+    source: ProbeSource,
     val: Option<&Value>,
     fallback_id: &str,
     scope: Option<&str>,
@@ -440,9 +437,9 @@ fn decode_wham_window(
         fallback_id.to_owned()
     };
     Some(QuotaLane {
-                observed_at_ms: now_ms,
-                source: ProbeSource::OauthApi,
-                reset_interval: None,
+        observed_at_ms: now_ms,
+        source,
+        reset_interval: None,
         id,
         scope: scope.map(str::to_owned),
         window_seconds,
@@ -457,11 +454,11 @@ fn probe_app_server_rpc(
     codex_bin: &Path,
     codex_home: &Path,
     env: &ProbeEnv,
-    now_ms: i64,
-    timeout: Duration,
-) -> Option<AccountQuota> {
+    sample: crate::Sample<'_>,
+    deadline: crate::Deadline,
+) -> Result<AccountQuota, ProviderDiagnostic> {
     let rpc_input = concat!(
-        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"frog-token-limits","version":"0.1.0"}}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"frog-token-limits","version":"0.2.0"}}}"#,
         "\n",
         r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#,
         "\n",
@@ -470,27 +467,33 @@ fn probe_app_server_rpc(
         r#"{"jsonrpc":"2.0","id":3,"method":"account/rateLimits/read","params":{}}"#,
         "\n"
     );
-    let mut child_envs: Vec<(&str, &std::ffi::OsStr)> =
-        vec![("CODEX_HOME", codex_home.as_os_str())];
-    if let Some(p) = env.path_os() {
-        child_envs.push(("PATH", p));
-    }
+    let child_envs = [
+        ("CODEX_HOME", codex_home.as_os_str()),
+        ("HOME", env.home_dir.as_os_str()),
+    ];
     let out = run_bounded(
         codex_bin,
         &["-s", "read-only", "-a", "never", "app-server"],
         &child_envs,
         None,
         Some(rpc_input.as_bytes()),
-        timeout,
+        deadline.remaining(),
     )
-    .ok()?;
-    parse_app_server_stdout(&out.stdout, now_ms)
+    .map_err(|_| ProviderDiagnostic::new("codex", DiagnosticCode::ReadFailed))?;
+    if out.timed_out {
+        return Err(ProviderDiagnostic::new(
+            "codex",
+            DiagnosticCode::ProbeTimeout,
+        ));
+    }
+    parse_app_server_stdout(&out.stdout, sample)
+        .ok_or_else(|| ProviderDiagnostic::new("codex", DiagnosticCode::ParseFailed))
 }
 
 #[must_use]
-pub fn parse_app_server_stdout(stdout: &[u8], now_ms: i64) -> Option<AccountQuota> {
+pub fn parse_app_server_stdout(stdout: &[u8], sample: crate::Sample<'_>) -> Option<AccountQuota> {
     let text = std::str::from_utf8(stdout).ok()?;
-    let mut account_email: Option<String> = None;
+    let mut account_id: Option<String> = None;
     let mut account_plan: Option<String> = None;
     let mut rate_result: Option<Value> = None;
 
@@ -505,7 +508,10 @@ pub fn parse_app_server_stdout(stdout: &[u8], now_ms: i64) -> Option<AccountQuot
                 .and_then(|r| r.get("account").or(Some(r)))
                 .and_then(Value::as_object)
         {
-            account_email = acc.get("email").and_then(Value::as_str).map(str::to_owned);
+            account_id = acc
+                .get("accountId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             account_plan = acc
                 .get("planType")
                 .or_else(|| acc.get("plan_type"))
@@ -519,26 +525,88 @@ pub fn parse_app_server_stdout(stdout: &[u8], now_ms: i64) -> Option<AccountQuot
     }
 
     let res = rate_result?;
-    let rl = res.get("rateLimits").unwrap_or(&res);
-    parse_codex_rate_limits_object(
-        rl,
-        account_email.as_deref().unwrap_or("local-codex"),
+    let id = account_id.as_deref().unwrap_or_default();
+    let primary = res.get("rateLimits");
+    let mut account = parse_codex_rate_limits_object(
+        primary.unwrap_or(&res),
+        id,
         account_plan.as_deref(),
         ProbeSource::CliRpc,
-        now_ms,
-    )
+        sample,
+    );
+    if let Some(map) = res.get("rateLimitsByLimitId").and_then(Value::as_object) {
+        for (limit_id, entry) in map {
+            if Some(entry) == primary
+                || primary
+                    .and_then(|p| p.get("limitId"))
+                    .and_then(Value::as_str)
+                    == Some(limit_id)
+            {
+                continue;
+            }
+            if let Some(mut scoped) = parse_codex_rate_limits_object(
+                entry,
+                id,
+                account_plan.as_deref(),
+                ProbeSource::CliRpc,
+                sample,
+            ) {
+                for lane in &mut scoped.lanes {
+                    lane.id = format!("extra:{}:{}", slugify(limit_id), lane.id);
+                    lane.scope = Some(
+                        entry
+                            .get("limitName")
+                            .and_then(Value::as_str)
+                            .unwrap_or(limit_id)
+                            .to_owned(),
+                    );
+                }
+                if let Some(main) = &mut account {
+                    main.lanes.extend(scoped.lanes);
+                } else {
+                    account = Some(scoped);
+                }
+            }
+        }
+    }
+    let credits = res
+        .pointer("/rateLimitResetCredits/availableCount")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok());
+    if account.is_none() && credits.is_some() {
+        account = Some(AccountQuota {
+            agent: "codex".into(),
+            account_scope: account_scope_hash("codex", id, sample.salt),
+            plan: account_plan,
+            via: None,
+            observed_at_ms: sample.at_ms,
+            expires_at_ms: None,
+            source: ProbeSource::CliRpc,
+            bottleneck_used_bps: None,
+            next_reset_at_ms: None,
+            reset_credits: credits,
+            lanes: Vec::new(),
+        });
+    }
+    let mut account = account?;
+    account.reset_credits = credits;
+    Some(account.finalize(sample.at_ms))
 }
 
 #[must_use]
-pub fn read_latest_session_rate_limits(codex_home: &Path, now_ms: i64) -> Option<AccountQuota> {
+pub fn read_latest_session_rate_limits(
+    codex_home: &Path,
+    sample: crate::Sample<'_>,
+    deadline: crate::Deadline,
+) -> Option<AccountQuota> {
     let sessions_dir = codex_home.join("sessions");
-    let newest = find_newest_jsonl(&sessions_dir, 4)?;
+    let newest = find_newest_jsonl(&sessions_dir, 4, deadline)?;
     let mut file = fs::File::open(&newest).ok()?;
     let len = file.metadata().ok()?.len();
     let offset = len.saturating_sub(TAIL_BYTES);
     file.seek(SeekFrom::Start(offset)).ok()?;
     let mut buf = Vec::new();
-    file.read_to_end(&mut buf).ok()?;
+    file.take(TAIL_BYTES).read_to_end(&mut buf).ok()?;
     let text = String::from_utf8_lossy(&buf);
 
     for line in text.lines().rev() {
@@ -551,14 +619,24 @@ pub fn read_latest_session_rate_limits(codex_home: &Path, now_ms: i64) -> Option
         let Some(rl) = val.get("payload").and_then(|p| p.get("rate_limits")) else {
             continue;
         };
+        let Some(observed) = val
+            .get("timestamp")
+            .and_then(parse_timestamp_ms)
+            .filter(|t| *t <= sample.at_ms)
+        else {
+            continue;
+        };
         if let Some(quota) = parse_codex_rate_limits_object(
             rl,
-            &codex_home.to_string_lossy(),
+            "",
             None,
             ProbeSource::SessionLogCache,
-            now_ms,
+            crate::Sample {
+                at_ms: observed,
+                ..sample
+            },
         ) {
-            return Some(quota);
+            return Some(quota.finalize(sample.at_ms));
         }
     }
     None
@@ -569,14 +647,16 @@ pub fn parse_codex_rate_limits_object(
     identity: &str,
     fallback_plan: Option<&str>,
     source: ProbeSource,
-    now_ms: i64,
+    sample: crate::Sample<'_>,
 ) -> Option<AccountQuota> {
+    let now_ms = sample.at_ms;
     let obj = rl.as_object()?;
     let mut lanes = Vec::new();
-    if let Some(lane) = decode_wham_window(obj.get("primary"), "primary", None) {
+    if let Some(lane) = decode_wham_window(now_ms, source, obj.get("primary"), "primary", None) {
         lanes.push(lane);
     }
-    if let Some(lane) = decode_wham_window(obj.get("secondary"), "secondary", None) {
+    if let Some(lane) = decode_wham_window(now_ms, source, obj.get("secondary"), "secondary", None)
+    {
         lanes.push(lane);
     }
     if lanes.is_empty() {
@@ -595,7 +675,7 @@ pub fn parse_codex_rate_limits_object(
             observed_at_ms: now_ms,
             expires_at_ms: None,
             agent: "codex".to_owned(),
-            account_scope: account_scope_hash("codex", identity),
+            account_scope: account_scope_hash("codex", identity, sample.salt),
             plan,
             via: None,
             source,
@@ -608,26 +688,33 @@ pub fn parse_codex_rate_limits_object(
     )
 }
 
-fn find_newest_jsonl(dir: &Path, max_depth: u8) -> Option<PathBuf> {
+fn find_newest_jsonl(dir: &Path, max_depth: u8, deadline: crate::Deadline) -> Option<PathBuf> {
     if max_depth == 0 {
         return None;
     }
     let entries = fs::read_dir(dir).ok()?;
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
     for entry in entries.flatten() {
+        if deadline.remaining().is_zero() {
+            return None;
+        }
         let path = entry.path();
         let Ok(meta) = entry.metadata() else {
             continue;
         };
+        if entry.file_type().ok()?.is_symlink() {
+            continue;
+        }
         if meta.is_dir() {
-            if let Some(sub_path) = find_newest_jsonl(&path, max_depth - 1)
+            if let Some(sub_path) = find_newest_jsonl(&path, max_depth - 1, deadline)
                 && let Ok(sub_meta) = fs::metadata(&sub_path)
                 && let Ok(mtime) = sub_meta.modified()
                 && best.as_ref().is_none_or(|(b_time, _)| mtime > *b_time)
             {
                 best = Some((mtime, sub_path));
             }
-        } else if path.extension().and_then(|s| s.to_str()) == Some("jsonl")
+        } else if meta.is_file()
+            && path.extension().and_then(|s| s.to_str()) == Some("jsonl")
             && let Ok(mtime) = meta.modified()
             && best.as_ref().is_none_or(|(b_time, _)| mtime > *b_time)
         {

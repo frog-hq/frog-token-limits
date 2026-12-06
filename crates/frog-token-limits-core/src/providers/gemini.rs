@@ -1,5 +1,3 @@
-use std::{collections::BTreeMap, fs, time::Duration};
-
 use serde_json::Value;
 
 use crate::{
@@ -18,15 +16,24 @@ const LOAD_ASSIST_URL: &str = "https://cloudcode-pa.googleapis.com/v1internal:lo
 pub fn probe(
     env: &ProbeEnv,
     transport: &dyn HttpTransport,
-    now_ms: i64,
-    timeout: Duration,
+    sample: crate::Sample<'_>,
+    deadline: crate::Deadline,
 ) -> (Vec<AccountQuota>, Vec<ProviderDiagnostic>) {
+    let now_ms = sample.at_ms;
     let creds_path = env.home_dir.join(".gemini/oauth_creds.json");
-    let Ok(raw) = fs::read_to_string(creds_path) else {
-        return (Vec::new(), Vec::new());
+    let raw = match crate::read_optional(&creds_path, "gemini") {
+        Ok(Some(raw)) => raw,
+        Ok(None) => return (vec![], vec![]),
+        Err(d) => return (vec![], vec![d]),
     };
     let Ok(json) = serde_json::from_str::<Value>(&raw) else {
-        return (Vec::new(), Vec::new());
+        return (
+            vec![],
+            vec![ProviderDiagnostic::new(
+                "gemini",
+                DiagnosticCode::ParseFailed,
+            )],
+        );
     };
     let Some(access_token) = json
         .get("access_token")
@@ -34,7 +41,13 @@ pub fn probe(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
-        return (Vec::new(), Vec::new());
+        return (
+            vec![],
+            vec![ProviderDiagnostic::new(
+                "gemini",
+                DiagnosticCode::ParseFailed,
+            )],
+        );
     };
 
     if let Some(exp_ms) = json.get("expiry_date").and_then(parse_timestamp_ms)
@@ -56,9 +69,9 @@ pub fn probe(
         .and_then(decode_jwt_claims);
     let identity_seed = claims
         .as_ref()
-        .and_then(|c| c.get("sub").or_else(|| c.get("email")))
+        .and_then(|c| c.get("sub"))
         .and_then(Value::as_str)
-        .unwrap_or(access_token);
+        .unwrap_or_default();
 
     let headers = vec![
         ("Authorization".to_owned(), format!("Bearer {access_token}")),
@@ -70,15 +83,18 @@ pub fn probe(
     let mut project_id: Option<String> = None;
     let mut plan_label: Option<String> = None;
 
-    if let Ok(assist_resp) = transport.send(&HttpRequest {
+    let assist_resp = match transport.send(&HttpRequest {
         method: "POST".to_owned(),
         url: LOAD_ASSIST_URL.to_owned(),
         headers: headers.clone(),
         body: Some(assist_body.to_vec()),
-        timeout: timeout.min(Duration::from_secs(2)),
-    }) && assist_resp.status == 200
-        && let Ok(assist_json) = serde_json::from_slice::<Value>(&assist_resp.body)
-    {
+        timeout: deadline.remaining(),
+    }) {
+        Ok(resp) if resp.status == 200 => resp,
+        Ok(resp) => return (vec![], vec![resp.diagnostic("gemini", now_ms)]),
+        Err(e) => return (vec![], vec![e.diagnostic("gemini")]),
+    };
+    if let Ok(assist_json) = serde_json::from_slice::<Value>(&assist_resp.body) {
         if has_unsupported_consumer_tier(&assist_json) {
             return (
                 Vec::new(),
@@ -112,7 +128,7 @@ pub fn probe(
         url: QUOTA_URL.to_owned(),
         headers,
         body: Some(req_body),
-        timeout,
+        timeout: deadline.remaining(),
     }) {
         Ok(r) => r,
         Err(err) => {
@@ -135,20 +151,12 @@ pub fn probe(
             &resp.body,
             identity_seed,
             plan_label.as_deref(),
-            now_ms,
+            sample,
         ) {
             Some(acc) => (vec![acc], Vec::new()),
-            None => (Vec::new(), Vec::new()),
+            None => (vec![], vec![resp.diagnostic("gemini", now_ms)]),
         },
-        401 => (
-            Vec::new(),
-            vec![ProviderDiagnostic {
-                agent: "gemini".to_owned(),
-                code: DiagnosticCode::CredentialsExpired,
-                retry_after_ms: None,
-            }],
-        ),
-        _ => (Vec::new(), Vec::new()),
+        _ => (vec![], vec![resp.diagnostic("gemini", now_ms)]),
     }
 }
 
@@ -178,64 +186,49 @@ pub fn parse_retrieve_quota_response(
     body: &[u8],
     identity_seed: &str,
     plan_label: Option<&str>,
-    now_ms: i64,
+    sample: crate::Sample<'_>,
 ) -> Option<AccountQuota> {
+    let now_ms = sample.at_ms;
     let json: Value = serde_json::from_slice(body).ok()?;
     let buckets = json.get("buckets")?.as_array()?;
-    let mut tier_best: BTreeMap<&'static str, (u32, Option<i64>)> = BTreeMap::new();
-
-    for entry in buckets {
-        let Some(obj) = entry.as_object() else {
-            continue;
-        };
-        let model_id = obj
-            .get("modelId")
-            .or_else(|| obj.get("model_id"))
-            .and_then(Value::as_str)
-            .unwrap_or("pro")
-            .to_ascii_lowercase();
-        let rem = obj
-            .get("remainingFraction")
-            .or_else(|| obj.get("remaining_fraction"))
-            .and_then(Value::as_f64)?;
-        let Some(used_bps) = remaining_fraction_to_used_bps(rem) else {
-            continue;
-        };
-        let reset_ms = obj
-            .get("resetTime")
-            .or_else(|| obj.get("reset_time"))
-            .and_then(parse_timestamp_ms);
-        let tier = if model_id.contains("flash-lite") || model_id.contains("lite") {
-            "Flash Lite"
-        } else if model_id.contains("flash") {
-            "Flash"
-        } else {
-            "Pro"
-        };
-        let current = tier_best.entry(tier).or_insert((used_bps, reset_ms));
-        if used_bps > current.0 {
-            *current = (used_bps, reset_ms);
-        }
-    }
-
     let mut lanes = Vec::new();
-    for tier in ["Pro", "Flash", "Flash Lite"] {
-        if let Some(&(used_bps, resets_at_ms)) = tier_best.get(tier) {
-            lanes.push(QuotaLane {
-                observed_at_ms: now_ms,
-                source: ProbeSource::OauthApi,
-                reset_interval: None,
-                id: format!("gemini:{}", tier.to_ascii_lowercase().replace(' ', "-")),
-                scope: Some(tier.to_owned()),
-                window_seconds: Some(86_400),
-                used_bps: Some(used_bps),
-                resets_at_ms,
-                already_reset: false,
-                amount: None,
-            });
-        }
+    for bucket in buckets {
+        let Some(model) = bucket
+            .get("modelId")
+            .or_else(|| bucket.get("model_id"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let used_bps = bucket
+            .get("remainingFraction")
+            .or_else(|| bucket.get("remaining_fraction"))
+            .and_then(Value::as_f64)
+            .and_then(remaining_fraction_to_used_bps);
+        let resets_at_ms = bucket
+            .get("resetTime")
+            .or_else(|| bucket.get("reset_time"))
+            .and_then(parse_timestamp_ms);
+        let unit = bucket.get("tokenType").and_then(Value::as_str);
+        lanes.push(QuotaLane {
+            observed_at_ms: now_ms,
+            source: ProbeSource::OauthApi,
+            reset_interval: None,
+            id: unit.map_or_else(
+                || format!("gemini:{model}"),
+                |u| format!("gemini:{model}:{u}"),
+            ),
+            scope: Some(model.to_owned()),
+            window_seconds: bucket
+                .get("windowSeconds")
+                .or_else(|| bucket.get("window_seconds"))
+                .and_then(Value::as_u64),
+            used_bps,
+            resets_at_ms,
+            already_reset: false,
+            amount: None,
+        });
     }
-
     if lanes.is_empty() {
         return None;
     }
@@ -245,7 +238,7 @@ pub fn parse_retrieve_quota_response(
             observed_at_ms: now_ms,
             expires_at_ms: None,
             agent: "gemini".to_owned(),
-            account_scope: account_scope_hash("gemini", identity_seed),
+            account_scope: account_scope_hash("gemini", identity_seed, sample.salt),
             plan: plan_label.map(str::to_owned),
             via: None,
             source: ProbeSource::OauthApi,

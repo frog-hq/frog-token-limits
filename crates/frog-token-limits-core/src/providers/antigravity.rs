@@ -2,7 +2,6 @@ use std::{
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 use serde_json::Value;
@@ -11,7 +10,7 @@ use crate::{
     ProbeEnv,
     model::{
         AccountQuota, DiagnosticCode, ProbeSource, ProviderDiagnostic, QuotaLane,
-        account_scope_hash, parse_timestamp_ms, remaining_fraction_to_used_bps, slugify,
+        parse_timestamp_ms, remaining_fraction_to_used_bps, slugify,
     },
     subprocess::{find_in_path, is_executable, run_bounded},
 };
@@ -20,37 +19,39 @@ use crate::{
 pub fn probe(
     env: &ProbeEnv,
     now_ms: i64,
-    timeout: Duration,
+    deadline: crate::Deadline,
 ) -> (Vec<AccountQuota>, Vec<ProviderDiagnostic>) {
-    if !env.allow_cli_subprocess {
-        return (Vec::new(), Vec::new());
-    }
     let Some(binary) = resolve_agy_binary(env) else {
         return (Vec::new(), Vec::new());
     };
-    if !supports_usage_print(&binary, env) {
-        return (Vec::new(), Vec::new());
+    let failed = |code| (Vec::new(), vec![ProviderDiagnostic::new("agy", code)]);
+    if !env.allow_cli_subprocess {
+        return failed(DiagnosticCode::ReadFailed);
+    }
+    if !supports_usage_print(&binary, env, deadline) {
+        return failed(if deadline.remaining().is_zero() {
+            DiagnosticCode::ProbeTimeout
+        } else {
+            DiagnosticCode::UnsupportedTier
+        });
     }
 
-    let guard_dir =
-        std::env::temp_dir().join(format!("frog-limits-agy-{}-{}", std::process::id(), now_ms));
-    if setup_browser_guard_dir(&guard_dir).is_err() {
-        return (Vec::new(), Vec::new());
+    let Ok(private_dir) = crate::subprocess::private_tempdir() else {
+        return failed(DiagnosticCode::ReadFailed);
+    };
+    let guard_dir = private_dir.path();
+    if setup_browser_guard_dir(guard_dir).is_err() {
+        return failed(DiagnosticCode::ReadFailed);
     }
-
-    let mut path_val = OsString::from(guard_dir.as_os_str());
-    path_val.push(":");
-    if let Some(existing) = env.path_os() {
-        path_val.push(existing);
-    } else {
-        path_val.push("/usr/bin:/bin");
-    }
+    let mut path_val = OsString::from(guard_dir);
+    path_val.push(":/usr/bin:/bin");
     let browser_stub = guard_dir.join("open");
     let disable_update = OsString::from("true");
 
-    let envs: [(&str, &std::ffi::OsStr); 3] = [
+    let envs: [(&str, &std::ffi::OsStr); 4] = [
         ("AGY_CLI_DISABLE_AUTO_UPDATE", disable_update.as_os_str()),
         ("PATH", path_val.as_os_str()),
+        ("HOME", env.home_dir.as_os_str()),
         ("BROWSER", browser_stub.as_os_str()),
     ];
 
@@ -65,11 +66,10 @@ pub fn probe(
             "15s",
         ],
         &envs,
-        Some(&guard_dir),
+        Some(guard_dir),
         None,
-        timeout,
+        deadline.remaining(),
     );
-    let _ = fs::remove_dir_all(&guard_dir);
 
     match result {
         Ok(out) if out.timed_out => (
@@ -81,15 +81,13 @@ pub fn probe(
             }],
         ),
         Ok(out) if out.exit_code == Some(0) => {
-            if let Some(acc) =
-                parse_cli_usage_report(&out.stdout, &env.home_dir.to_string_lossy(), now_ms)
-            {
+            if let Some(acc) = parse_cli_usage_report(&out.stdout, now_ms) {
                 (vec![acc], Vec::new())
             } else {
-                (Vec::new(), Vec::new())
+                failed(DiagnosticCode::ParseFailed)
             }
         }
-        _ => (Vec::new(), Vec::new()),
+        _ => failed(DiagnosticCode::ReadFailed),
     }
 }
 
@@ -101,20 +99,19 @@ fn resolve_agy_binary(env: &ProbeEnv) -> Option<PathBuf> {
     find_in_path("agy", env.path_os())
 }
 
-fn supports_usage_print(binary: &Path, env: &ProbeEnv) -> bool {
+fn supports_usage_print(binary: &Path, env: &ProbeEnv, deadline: crate::Deadline) -> bool {
     let disable = OsString::from("true");
-    let mut envs: Vec<(&str, &std::ffi::OsStr)> =
-        vec![("AGY_CLI_DISABLE_AUTO_UPDATE", disable.as_os_str())];
-    if let Some(p) = env.path_os() {
-        envs.push(("PATH", p));
-    }
+    let envs: Vec<(&str, &std::ffi::OsStr)> = vec![
+        ("AGY_CLI_DISABLE_AUTO_UPDATE", disable.as_os_str()),
+        ("HOME", env.home_dir.as_os_str()),
+    ];
     let Ok(out) = run_bounded(
         binary,
         &["--version"],
         &envs,
         None,
         None,
-        Duration::from_secs(2),
+        deadline.remaining(),
     ) else {
         return false;
     };
@@ -164,11 +161,7 @@ fn setup_browser_guard_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 #[must_use]
-pub fn parse_cli_usage_report(
-    body: &[u8],
-    identity_seed: &str,
-    now_ms: i64,
-) -> Option<AccountQuota> {
+pub fn parse_cli_usage_report(body: &[u8], now_ms: i64) -> Option<AccountQuota> {
     let json: Value = serde_json::from_slice(body).ok()?;
     let obj = json.as_object()?;
     let payload = if obj.get("status").and_then(Value::as_str) == Some("SUCCESS") {
@@ -267,7 +260,7 @@ pub fn parse_cli_usage_report(
             observed_at_ms: now_ms,
             expires_at_ms: None,
             agent: "agy".to_owned(),
-            account_scope: account_scope_hash("agy", identity_seed),
+            account_scope: None,
             plan: None,
             via: None,
             source: ProbeSource::CliRpc,
