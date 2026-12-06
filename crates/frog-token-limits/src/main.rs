@@ -29,6 +29,13 @@ fn main() -> ExitCode {
                     eprintln!("{USAGE}");
                     return ExitCode::from(2);
                 };
+                if !frog_token_limits_core::KNOWN_AGENTS
+                    .iter()
+                    .any(|id| id.eq_ignore_ascii_case(val))
+                {
+                    eprintln!("{USAGE}");
+                    return ExitCode::from(2);
+                }
                 agent_filter = Some(val.clone());
             }
             "--timeout-ms" => {
@@ -37,7 +44,11 @@ fn main() -> ExitCode {
                     eprintln!("{USAGE}");
                     return ExitCode::from(2);
                 };
-                timeout = Duration::from_millis(ms.min(30_000));
+                if ms > 30_000 {
+                    eprintln!("Timeout must be at most 30000 ms.");
+                    return ExitCode::from(2);
+                }
+                timeout = Duration::from_millis(ms);
             }
             _ => {
                 eprintln!("{USAGE}");
@@ -49,7 +60,7 @@ fn main() -> ExitCode {
 
     let env = ProbeEnv::from_process();
     let cache_dir = default_cache_dir(&env.home_dir);
-    let now_ms = current_unix_ms();
+
     let report = probe_with_options(
         &env,
         &UreqTransport,
@@ -68,11 +79,11 @@ fn main() -> ExitCode {
         let Ok(text) = serde_json::to_string_pretty(&report) else {
             return ExitCode::FAILURE;
         };
-        println!("{text}");
+        println!("{}", terminal_json(&text));
         return ExitCode::SUCCESS;
     }
 
-    print_human_report(&report, now_ms);
+    print_human_report(&report, current_unix_ms());
     ExitCode::SUCCESS
 }
 
@@ -86,8 +97,11 @@ fn default_cache_dir(home: &std::path::Path) -> PathBuf {
 }
 
 fn print_human_report(report: &LimitsReport, now_ms: i64) {
+    for diag in &report.diagnostics {
+        eprintln!("{}: {:?}", terminal_safe(&diag.agent), diag.code);
+    }
     if report.accounts.is_empty() {
-        println!("No active subscription quota limits detected.");
+        println!("No quota observations available.");
         return;
     }
     println!(
@@ -103,10 +117,19 @@ fn print_human_report(report: &LimitsReport, now_ms: i64) {
             ("gemini", None) => "Gemini CLI".to_owned(),
             (a, None) => a.to_owned(),
         };
-        let plan = acc.plan.as_deref().unwrap_or("—");
+        let agent_name = terminal_safe(&agent_name);
+        let plan = terminal_safe(acc.plan.as_deref().unwrap_or("—"));
+        if acc.source == frog_token_limits_core::ProbeSource::SessionLogCache
+            || report.outcomes.iter().any(|o| {
+                o.agent == acc.agent && o.status == frog_token_limits_core::ProbeStatus::Failed
+            })
+        {
+            println!(
+                "{agent_name} last observed at {} ms UTC ({:?})",
+                acc.observed_at_ms, acc.source
+            );
+        }
         for (i, lane) in acc.lanes.iter().enumerate() {
-            let agent_name = terminal_safe(&agent_name);
-            let plan = terminal_safe(plan);
             let left_agent = if i == 0 { agent_name.as_str() } else { "" };
             let left_plan = if i == 0 { plan.as_str() } else { "" };
             let win = terminal_safe(&format_lane_label(lane));
@@ -170,7 +193,7 @@ fn format_lane_reset(lane: &QuotaLane, now_ms: i64) -> String {
     if rem_ms <= 0 {
         return "Reset since observed".to_owned();
     }
-    let mins = (rem_ms + 59_999) / 60_000;
+    let mins = rem_ms.saturating_add(59_999) / 60_000;
     if mins < 60 {
         format!("in {mins} min")
     } else if mins < 48 * 60 {
@@ -182,6 +205,22 @@ fn format_lane_reset(lane: &QuotaLane, now_ms: i64) -> String {
     }
 }
 
+fn unsafe_char(c: char) -> bool {
+    c.is_control()
+        || matches!(c,'\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+}
 fn terminal_safe(text: &str) -> String {
-    text.chars().filter(|c| !c.is_control() && !matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')).collect()
+    text.chars().filter(|c| !unsafe_char(*c)).collect()
+}
+fn terminal_json(json: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        if c != '\n' && unsafe_char(c) {
+            let _ = write!(out, "\\u{:04x}", u32::from(c));
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
