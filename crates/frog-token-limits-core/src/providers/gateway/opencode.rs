@@ -3,6 +3,7 @@ pub(super) const ADAPTER: Adapter = Adapter {
     host: Some("opencode.ai"),
     endpoint: "/zen/go/v1/usage",
     parse,
+    reports_no_limits: super::limits_always_expected,
 };
 
 fn parse(agent: &str, json: &Value, sample: crate::Sample<'_>) -> Option<AccountQuota> {

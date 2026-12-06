@@ -45,6 +45,10 @@ struct Adapter {
     host: Option<&'static str>,
     endpoint: &'static str,
     parse: fn(&str, &Value, crate::Sample<'_>) -> Option<AccountQuota>,
+    reports_no_limits: fn(&Value) -> bool,
+}
+const fn limits_always_expected(_: &Value) -> bool {
+    false
 }
 const ADAPTERS: &[Adapter] = &[
     openrouter::ADAPTER,
@@ -133,8 +137,18 @@ fn fetch(
         if let Some(account) = (adapter.parse)(agent, &json, sample.observed()) {
             return Ok(account);
         }
+        if (adapter.reports_no_limits)(&json) {
+            return Err(ProviderDiagnostic::new(
+                agent,
+                DiagnosticCode::UnsupportedTier,
+            ));
+        }
     }
     Err(diagnostic)
+}
+#[cfg(test)]
+pub(crate) fn sub2api_reports_no_limits(body: &[u8]) -> bool {
+    serde_json::from_slice(body).is_ok_and(|json| (sub2api::ADAPTER.reports_no_limits)(&json))
 }
 #[cfg(test)]
 pub(crate) fn parse_sub2api_response(

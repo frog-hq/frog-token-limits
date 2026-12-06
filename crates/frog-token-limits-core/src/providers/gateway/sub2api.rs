@@ -4,7 +4,22 @@ pub(super) const ADAPTER: Adapter = Adapter {
     host: None,
     endpoint: "/v1/usage?days=30&timezone=UTC",
     parse,
+    reports_no_limits,
 };
+
+const UNLIMITED_REMAINING: f64 = -1.0;
+
+fn reports_no_limits(json: &Value) -> bool {
+    let unlimited_subscription = json.get("balance").is_none()
+        && json
+            .get("remaining")
+            .and_then(Value::as_f64)
+            .is_some_and(|v| (v - UNLIMITED_REMAINING).abs() < f64::EPSILON);
+    let uncapped_key = json.get("mode").and_then(Value::as_str) == Some("quota_limited")
+        && json.get("quota").is_none()
+        && json.get("rate_limits").is_none();
+    unlimited_subscription || uncapped_key
+}
 
 fn parse(agent: &str, json: &Value, sample: crate::Sample<'_>) -> Option<AccountQuota> {
     let now_ms = sample.at_ms;
@@ -125,6 +140,7 @@ fn parse(agent: &str, json: &Value, sample: crate::Sample<'_>) -> Option<Account
     }
 
     if lanes.is_empty()
+        && !reports_no_limits(json)
         && let Some(bal) = obj
             .get("balance")
             .or_else(|| obj.get("remaining"))

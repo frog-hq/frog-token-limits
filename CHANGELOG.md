@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.1
+
+- sub2api: a subscription group without limits (`remaining: -1`) and a quota-limited key without quota or rate limits report `unsupportedTier` instead of a negative balance or a parse failure. A wallet `balance` is still read as is.
+
 ## 0.2.0
 
 - Schema 2 adds per-agent outcomes, account and lane observation times, lane sources, subscription expiry and reported reset intervals. An elapsed reset clears current usage and amounts.

@@ -588,6 +588,33 @@ mod tests {
         assert_eq!(sub_acc.via.as_deref(), Some("sub2api"));
         assert_eq!(sub_acc.bottleneck_used_bps, Some(2_500));
 
+        let sample = Sample {
+            invalid: None,
+            cache_dir: None,
+            started: SystemTime::now(),
+            live_clock: false,
+            at_ms: now_ms,
+            salt: None,
+        };
+        for unlimited in [
+            br#"{"mode":"unrestricted","isValid":true,"planName":"Pool","unit":"USD","remaining":-1,"subscription":{"daily_usage_usd":3,"weekly_usage_usd":9,"monthly_usage_usd":20,"daily_limit_usd":null,"weekly_limit_usd":null,"monthly_limit_usd":null}}"#.as_slice(),
+            br#"{"mode":"quota_limited","isValid":true,"status":"active"}"#.as_slice(),
+        ] {
+            assert!(providers::gateway::parse_sub2api_response("claude", unlimited, sample).is_none());
+            assert!(providers::gateway::sub2api_reports_no_limits(unlimited));
+        }
+        let wallet = br#"{"mode":"unrestricted","isValid":true,"planName":"Wallet","remaining":-1,"unit":"USD","balance":-1}"#;
+        assert!(!providers::gateway::sub2api_reports_no_limits(wallet));
+        let wallet_acc = providers::gateway::parse_sub2api_response("claude", wallet, sample)
+            .expect("wallet balance is a reading");
+        assert_eq!(
+            wallet_acc.lanes[0]
+                .amount
+                .as_ref()
+                .and_then(|a| a.remaining_micros),
+            Some(-1_000_000)
+        );
+
         let agy_body = br#"{
             "status": "SUCCESS",
             "command": {
