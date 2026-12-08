@@ -646,3 +646,95 @@ fn long_lane_ids_are_stable_and_distinct() {
     );
     assert_eq!(account.clone().finalize(NOW), account);
 }
+
+#[test]
+fn gemini_only_probes_the_selected_auth_method() {
+    let mut fixture = Fixture::new();
+    fixture.set("GEMINI_API_KEY", "synthetic");
+    fixture.set(
+        "GOOGLE_GEMINI_BASE_URL",
+        "https://generativelanguage.googleapis.com.example",
+    );
+    let http = Recording::new(|_| response(401, &Value::Null));
+    for credentials in [None, Some("{")] {
+        if let Some(raw) = credentials {
+            fixture.put(".gemini/oauth_creds.json", raw);
+        }
+        let report = fixture.probe("gemini", &http);
+        assert_eq!(report.outcomes[0].status, ProbeStatus::UnsupportedGateway);
+        assert!(report.accounts.is_empty());
+        assert!(report.diagnostics.is_empty());
+    }
+    for base in ["  ", "https://generativelanguage.googleapis.com"] {
+        fixture.set("GOOGLE_GEMINI_BASE_URL", base);
+        assert_eq!(
+            fixture.probe("gemini", &http).outcomes[0].status,
+            ProbeStatus::Absent
+        );
+    }
+    fixture.put(
+        ".gemini/settings.json",
+        r#"{"security":{"auth":{"selectedType":"vertex-ai"}}}"#,
+    );
+    fixture.set("GOOGLE_VERTEX_BASE_URL", "https://vertex.example");
+    assert_eq!(
+        fixture.probe("gemini", &http).outcomes[0].status,
+        ProbeStatus::UnsupportedGateway
+    );
+    fixture.set("GOOGLE_GEMINI_BASE_URL", "https://custom.example");
+    fixture.put(
+        ".gemini/settings.json",
+        r#"{"security":{"auth":{"selectedType":"oauth-personal"}}}"#,
+    );
+    assert_eq!(
+        fixture.probe("gemini", &http).diagnostics[0].code,
+        DiagnosticCode::ParseFailed
+    );
+    assert!(http.requests().is_empty());
+}
+
+#[test]
+fn blank_bases_fall_through_and_missing_gateway_keys_are_absent() {
+    let mut fixture = Fixture::new();
+    let http = Recording::new(|_| response(200, &json!({"data":{"limit":40,"limit_remaining":2}})));
+    fixture.set("ANTHROPIC_BASE_URL", "  ");
+    fixture.set("OPENAI_BASE_URL", "\t");
+    for agent in ["claude", "codex"] {
+        assert_eq!(
+            fixture.probe(agent, &http).outcomes[0].status,
+            ProbeStatus::Absent
+        );
+    }
+    fixture.put(
+        ".claude/settings.json",
+        r#"{"env":{"ANTHROPIC_BASE_URL":"https://openrouter.ai","ANTHROPIC_AUTH_TOKEN":" "}}"#,
+    );
+    fixture.put(
+        ".codex/config.toml",
+        "model_provider='custom'\n[model_providers.custom]\nbase_url=' '\nenv_key='CUSTOM_KEY'",
+    );
+    fixture.set("OPENAI_BASE_URL", "https://custom.example");
+    assert_eq!(
+        fixture.probe("codex", &http).outcomes[0].status,
+        ProbeStatus::UnsupportedGateway
+    );
+    fixture.put(".codex/config.toml", "model_provider='custom'\n[model_providers.custom]\nbase_url='https://api.deepseek.com'\nenv_key='CUSTOM_KEY'");
+    for agent in ["claude", "codex"] {
+        let report = fixture.probe(agent, &http);
+        assert_eq!(report.outcomes[0].status, ProbeStatus::Absent);
+        assert!(report.diagnostics.is_empty());
+    }
+    assert!(http.requests().is_empty());
+    for key in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"] {
+        fixture.set(key, key);
+        let report = fixture.probe("claude", &http);
+        assert_eq!(report.outcomes[0].status, ProbeStatus::Ok);
+        assert!(
+            http.requests()
+                .last()
+                .expect("gateway request")
+                .headers
+                .contains(&("Authorization".into(), format!("Bearer {key}")))
+        );
+    }
+}

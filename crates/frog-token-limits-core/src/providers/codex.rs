@@ -125,20 +125,18 @@ impl Config {
 
     pub(crate) fn gateway(&self, env: &ProbeEnv) -> Result<Gateway, ProviderDiagnostic> {
         if let Some(provider) = self.provider()?
-            && let Some(base) = provider.get("base_url")
+            && let Some(value) = provider.get("base_url")
+            && let base = value.as_str().ok_or_else(Self::invalid)?
+            && !base.trim().is_empty()
         {
             let key = provider
                 .get("env_key")
                 .map(|k| k.as_str().ok_or_else(Self::invalid))
                 .transpose()?
                 .unwrap_or("OPENAI_API_KEY");
-            return Gateway::classify(
-                "codex",
-                base.as_str().ok_or_else(Self::invalid)?,
-                env.var(key),
-            );
+            return Gateway::classify("codex", base, env.var(key));
         }
-        if let Some(base) = env.var("OPENAI_BASE_URL") {
+        if let Some(base) = env.nonblank_var("OPENAI_BASE_URL") {
             return Gateway::classify("codex", &base, env.var("OPENAI_API_KEY"));
         }
         Ok(Gateway::Official)
@@ -146,7 +144,10 @@ impl Config {
 
     pub(crate) fn chatgpt_base(&self) -> Result<String, ProviderDiagnostic> {
         let invalid = Self::invalid;
-        let Some(value) = self.setting("chatgpt_base_url")? else {
+        let Some(value) = self
+            .setting("chatgpt_base_url")?
+            .filter(|s| !s.trim().is_empty())
+        else {
             return Ok(DEFAULT_WHAM_BASE.to_owned());
         };
         let url = crate::http::validated_base(value)

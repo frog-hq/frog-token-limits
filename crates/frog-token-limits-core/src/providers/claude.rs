@@ -61,34 +61,30 @@ pub(crate) fn detect_settings_gateway(env: &ProbeEnv) -> Result<Gateway, Provide
         .var("CLAUDE_CONFIG_DIR")
         .map_or_else(|| env.home_dir.join(".claude"), std::path::PathBuf::from);
     let invalid = || ProviderDiagnostic::new("claude", DiagnosticCode::ParseFailed);
-    let env_base = env.var("ANTHROPIC_BASE_URL");
-    let configured = if let Some(base) = env_base {
-        Some((
-            base,
-            env.var("ANTHROPIC_AUTH_TOKEN")
-                .or_else(|| env.var("ANTHROPIC_API_KEY")),
-        ))
-    } else {
-        let Some(raw) = crate::read_optional(&claude_dir.join("settings.json"), "claude")? else {
-            return Ok(Gateway::Official);
-        };
-        let json: Value = serde_json::from_str(&raw).map_err(|_| invalid())?;
-        json.pointer("/env/ANTHROPIC_BASE_URL")
-            .and_then(Value::as_str)
-            .map(|base| {
-                (
-                    base.to_owned(),
-                    json.pointer("/env/ANTHROPIC_AUTH_TOKEN")
-                        .or_else(|| json.pointer("/env/ANTHROPIC_API_KEY"))
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                )
-            })
+    let process_token = || {
+        env.nonblank_var("ANTHROPIC_AUTH_TOKEN")
+            .or_else(|| env.nonblank_var("ANTHROPIC_API_KEY"))
     };
-    let Some((base_url, token)) = configured else {
+    if let Some(base) = env.nonblank_var("ANTHROPIC_BASE_URL") {
+        return Gateway::classify("claude", &base, process_token());
+    }
+    let Some(raw) = crate::read_optional(&claude_dir.join("settings.json"), "claude")? else {
         return Ok(Gateway::Official);
     };
-    Gateway::classify("claude", &base_url, token)
+    let json: Value = serde_json::from_str(&raw).map_err(|_| invalid())?;
+    let setting = |path| {
+        json.pointer(path)
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+    };
+    let Some(base) = setting("/env/ANTHROPIC_BASE_URL") else {
+        return Ok(Gateway::Official);
+    };
+    let token = setting("/env/ANTHROPIC_AUTH_TOKEN")
+        .or_else(|| setting("/env/ANTHROPIC_API_KEY"))
+        .map(str::to_owned)
+        .or_else(process_token);
+    Gateway::classify("claude", base, token)
 }
 
 fn load_claude_credentials(

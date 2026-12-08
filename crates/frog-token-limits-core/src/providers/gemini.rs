@@ -1,16 +1,79 @@
 use serde_json::Value;
 
 use crate::{
-    ProbeEnv,
+    ProbeEnv, ProbeStatus,
     http::{HttpRequest, HttpTransport, decode_jwt_claims},
     model::{
         AccountQuota, DiagnosticCode, ProbeSource, ProviderDiagnostic, QuotaLane,
         parse_timestamp_ms, provider_scope, remaining_fraction_to_used_bps,
     },
+    providers::gateway::Gateway,
 };
 
 const QUOTA_URL: &str = "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota";
 const LOAD_ASSIST_URL: &str = "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist";
+
+pub(crate) fn probe_selected(
+    env: &ProbeEnv,
+    transport: &dyn HttpTransport,
+    sample: crate::Sample<'_>,
+    deadline: crate::Deadline,
+) -> Result<crate::Readings, ProbeStatus> {
+    match selected_route(env) {
+        Ok(Gateway::Official) => Ok(probe(env, transport, sample, deadline)),
+        Ok(Gateway::Absent) => Err(ProbeStatus::Absent),
+        Ok(Gateway::Unsupported) => Err(ProbeStatus::UnsupportedGateway),
+        Ok(Gateway::Supported(target)) => Ok(
+            match super::gateway::probe_gateway(&target, transport, sample, deadline) {
+                Ok(account) => (vec![account], vec![]),
+                Err(diagnostic) => (vec![], vec![diagnostic]),
+            },
+        ),
+        Err(diagnostic) => Ok((vec![], vec![diagnostic])),
+    }
+}
+
+fn selected_route(env: &ProbeEnv) -> Result<Gateway, ProviderDiagnostic> {
+    let path = env.home_dir.join(".gemini/settings.json");
+    let settings = crate::read_optional(&path, "gemini")?
+        .map(|raw| serde_json::from_str::<Value>(&raw))
+        .transpose()
+        .map_err(|_| ProviderDiagnostic::new("gemini", DiagnosticCode::ParseFailed))?;
+    let selected = settings
+        .as_ref()
+        .and_then(|json| json.pointer("/security/auth/selectedType"))
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| {
+            if env.var("GOOGLE_GENAI_USE_GCA").as_deref() == Some("true") {
+                "oauth-personal"
+            } else if env.var("GOOGLE_GENAI_USE_VERTEXAI").as_deref() == Some("true") {
+                "vertex-ai"
+            } else if env.nonblank_var("GEMINI_API_KEY").is_some()
+                || env.nonblank_var("GOOGLE_GEMINI_BASE_URL").is_some()
+            {
+                "gemini-api-key"
+            } else {
+                "oauth-personal"
+            }
+        });
+    let (base_key, token) = match selected {
+        "gemini-api-key" | "gateway" => {
+            ("GOOGLE_GEMINI_BASE_URL", env.nonblank_var("GEMINI_API_KEY"))
+        }
+        "vertex-ai" => ("GOOGLE_VERTEX_BASE_URL", env.nonblank_var("GOOGLE_API_KEY")),
+        "oauth-personal" => ("CODE_ASSIST_ENDPOINT", None),
+        _ => return Ok(Gateway::Absent),
+    };
+    let route = env
+        .nonblank_var(base_key)
+        .map_or(Ok(Gateway::Official), |base| {
+            Gateway::classify("gemini", &base, token)
+        })?;
+    if selected != "oauth-personal" && matches!(route, Gateway::Official) {
+        return Ok(Gateway::Absent);
+    }
+    Ok(route)
+}
 
 #[must_use]
 pub fn probe(

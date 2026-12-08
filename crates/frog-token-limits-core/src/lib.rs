@@ -121,6 +121,13 @@ impl ProbeEnv {
             "ANTHROPIC_API_KEY",
             "OPENAI_BASE_URL",
             "OPENAI_API_KEY",
+            "GEMINI_API_KEY",
+            "GOOGLE_GEMINI_BASE_URL",
+            "GOOGLE_API_KEY",
+            "GOOGLE_VERTEX_BASE_URL",
+            "GOOGLE_GENAI_USE_GCA",
+            "GOOGLE_GENAI_USE_VERTEXAI",
+            "CODE_ASSIST_ENDPOINT",
             "DEEPSEEK_API_KEY",
             "DEEPSEEK_KEY",
             "OPENROUTER_API_KEY",
@@ -153,6 +160,10 @@ impl ProbeEnv {
     #[must_use]
     pub fn var(&self, key: &str) -> Option<String> {
         self.vars.get(key)?.to_str().map(str::to_owned)
+    }
+
+    fn nonblank_var(&self, key: &str) -> Option<String> {
+        self.var(key).filter(|v| !v.trim().is_empty())
     }
 
     #[must_use]
@@ -287,11 +298,12 @@ fn probe_routed(
     sample: Sample<'_>,
     deadline: Deadline,
     official: impl FnOnce() -> Readings,
-) -> Option<Readings> {
+) -> Result<Readings, ProbeStatus> {
     use providers::gateway::{Gateway, probe_gateway};
     let gateway = match route {
-        Ok(Gateway::Unsupported) => return None,
-        Ok(Gateway::Official) => return Some(official()),
+        Ok(Gateway::Unsupported) => return Err(ProbeStatus::UnsupportedGateway),
+        Ok(Gateway::Absent) => return Err(ProbeStatus::Absent),
+        Ok(Gateway::Official) => return Ok(official()),
         Ok(Gateway::Supported(target)) => probe_gateway(&target, transport, sample, deadline),
         Err(diagnostic) => Err(diagnostic),
     };
@@ -301,7 +313,7 @@ fn probe_routed(
         Err(diagnostic) if !diagnostics.contains(&diagnostic) => diagnostics.insert(0, diagnostic),
         Err(_) => {}
     }
-    Some((accounts, diagnostics))
+    Ok((accounts, diagnostics))
 }
 
 fn probe_agent(
@@ -344,23 +356,26 @@ fn probe_agent(
                 )
             })
         }
-        "gemini" => Some(providers::gemini::probe(env, transport, sample, deadline)),
-        "agy" => Some(providers::antigravity::probe(env, sample, deadline)),
-        _ => Some(providers::standalone(
+        "gemini" => providers::gemini::probe_selected(env, transport, sample, deadline),
+        "agy" => Ok(providers::antigravity::probe(env, sample, deadline)),
+        _ => Ok(providers::standalone(
             agent, env, transport, sample, deadline,
         )),
     };
-    let Some((accounts, mut diagnostics)) = readings else {
-        return LimitsReport::new(
-            sample.at_ms,
-            vec![AgentOutcome {
-                agent: agent.into(),
-                status: ProbeStatus::UnsupportedGateway,
-                observed_at_ms: None,
-            }],
-            vec![],
-            vec![],
-        );
+    let (accounts, mut diagnostics) = match readings {
+        Ok(readings) => readings,
+        Err(status) => {
+            return LimitsReport::new(
+                sample.at_ms,
+                vec![AgentOutcome {
+                    agent: agent.into(),
+                    status,
+                    observed_at_ms: None,
+                }],
+                vec![],
+                vec![],
+            );
+        }
     };
     let now = fixed_now.unwrap_or_else(current_unix_ms);
     if invalid.into_inner() {
@@ -455,7 +470,7 @@ fn present(agent: &str, env: &ProbeEnv) -> bool {
         "agy" => ("agy", ".gemini/antigravity", &["ANTIGRAVITY_CLI_PATH"]),
         _ => return false,
     };
-    keys.iter().any(|k| env.vars.contains_key(*k))
+    keys.iter().any(|k| env.nonblank_var(k).is_some())
         || env.home_dir.join(dir).try_exists().unwrap_or(true)
         || subprocess::find_in_path(binary, env.path_os()).is_some()
 }

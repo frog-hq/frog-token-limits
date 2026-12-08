@@ -21,6 +21,7 @@ pub(crate) enum Gateway {
     Official,
     Supported(GatewayTarget),
     Unsupported,
+    Absent,
 }
 
 impl Gateway {
@@ -39,6 +40,7 @@ impl Gateway {
                     || host == "chatgpt.com"
                     || host.ends_with(".chatgpt.com")
             }
+            "gemini" => host.ends_with(".googleapis.com"),
             _ => false,
         };
         if !official && !ADAPTERS.iter().any(|a| a.host == host) {
@@ -55,10 +57,13 @@ impl Gateway {
         if official {
             return Ok(Self::Official);
         }
+        let Some(token) = token.filter(|t| !t.trim().is_empty()) else {
+            return Ok(Self::Absent);
+        };
         Ok(Self::Supported(GatewayTarget {
             agent: agent.to_owned(),
             base_url: base_url.to_owned(),
-            token: token.filter(|t| !t.trim().is_empty()).ok_or_else(invalid)?,
+            token,
         }))
     }
 }
