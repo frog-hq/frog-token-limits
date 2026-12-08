@@ -9,7 +9,7 @@ use crate::{
         AccountQuota, DiagnosticCode, ProbeSource, ProviderDiagnostic, QuotaAmount, QuotaLane,
         parse_timestamp_ms, provider_scope, slugify,
     },
-    providers::gateway::{GatewayTarget, is_official_provider_host, probe_gateway},
+    providers::gateway::Gateway,
 };
 
 const OAUTH_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
@@ -44,14 +44,6 @@ pub fn probe(
         .var("CLAUDE_CONFIG_DIR")
         .map_or_else(|| env.home_dir.join(".claude"), std::path::PathBuf::from);
 
-    match detect_settings_gateway(&claude_dir, env) {
-        Ok(Some(gw)) => match probe_gateway(&gw, transport, sample, deadline) {
-            Ok(acc) => accounts.push(acc),
-            Err(diag) => diagnostics.push(diag),
-        },
-        Ok(None) => {}
-        Err(diag) => diagnostics.push(diag),
-    }
     match load_claude_credentials(&claude_dir, env, now_ms, deadline) {
         Ok(Some(cred)) => match fetch_oauth_usage(&cred, transport, sample, deadline) {
             Ok(acc) => accounts.push(acc),
@@ -64,10 +56,10 @@ pub fn probe(
     (accounts, diagnostics)
 }
 
-pub(super) fn detect_settings_gateway(
-    claude_dir: &Path,
-    env: &ProbeEnv,
-) -> Result<Option<GatewayTarget>, ProviderDiagnostic> {
+pub(crate) fn detect_settings_gateway(env: &ProbeEnv) -> Result<Gateway, ProviderDiagnostic> {
+    let claude_dir = env
+        .var("CLAUDE_CONFIG_DIR")
+        .map_or_else(|| env.home_dir.join(".claude"), std::path::PathBuf::from);
     let invalid = || ProviderDiagnostic::new("claude", DiagnosticCode::ParseFailed);
     let env_base = env.var("ANTHROPIC_BASE_URL");
     let configured = if let Some(base) = env_base {
@@ -78,7 +70,7 @@ pub(super) fn detect_settings_gateway(
         ))
     } else {
         let Some(raw) = crate::read_optional(&claude_dir.join("settings.json"), "claude")? else {
-            return Ok(None);
+            return Ok(Gateway::Official);
         };
         let json: Value = serde_json::from_str(&raw).map_err(|_| invalid())?;
         json.pointer("/env/ANTHROPIC_BASE_URL")
@@ -94,17 +86,9 @@ pub(super) fn detect_settings_gateway(
             })
     };
     let Some((base_url, token)) = configured else {
-        return Ok(None);
+        return Ok(Gateway::Official);
     };
-    if is_official_provider_host(&base_url) {
-        return Ok(None);
-    }
-    let token = token.filter(|t| !t.trim().is_empty()).ok_or_else(invalid)?;
-    Ok(Some(GatewayTarget {
-        agent: "claude".into(),
-        base_url,
-        token,
-    }))
+    Gateway::classify("claude", &base_url, token)
 }
 
 fn load_claude_credentials(

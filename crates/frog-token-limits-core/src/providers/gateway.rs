@@ -17,48 +17,64 @@ pub struct GatewayTarget {
     pub token: String,
 }
 
-#[must_use]
-pub fn is_official_provider_host(base_url: &str) -> bool {
-    let Ok(parsed) = Url::parse(base_url.trim()) else {
-        return false;
-    };
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
-    let lower = host.to_ascii_lowercase();
-    lower == "api.anthropic.com"
-        || lower.ends_with(".anthropic.com")
-        || lower == "api.openai.com"
-        || lower.ends_with(".openai.com")
-        || lower == "chatgpt.com"
-        || lower.ends_with(".chatgpt.com")
-        || lower.ends_with(".googleapis.com")
+pub(crate) enum Gateway {
+    Official,
+    Supported(GatewayTarget),
+    Unsupported,
+}
+
+impl Gateway {
+    pub(super) fn classify(
+        agent: &str,
+        base_url: &str,
+        token: Option<String>,
+    ) -> Result<Self, ProviderDiagnostic> {
+        let invalid = || ProviderDiagnostic::new(agent, DiagnosticCode::ParseFailed);
+        let url = Url::parse(base_url.trim()).map_err(|_| invalid())?;
+        let host = url.host_str().ok_or_else(invalid)?;
+        let official = match agent {
+            "claude" => host.ends_with(".anthropic.com"),
+            "codex" => {
+                host.ends_with(".openai.com")
+                    || host == "chatgpt.com"
+                    || host.ends_with(".chatgpt.com")
+            }
+            _ => false,
+        };
+        if !official && !ADAPTERS.iter().any(|a| a.host == host) {
+            return Ok(Self::Unsupported);
+        }
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(invalid());
+        }
+        if official {
+            return Ok(Self::Official);
+        }
+        Ok(Self::Supported(GatewayTarget {
+            agent: agent.to_owned(),
+            base_url: base_url.to_owned(),
+            token: token.filter(|t| !t.trim().is_empty()).ok_or_else(invalid)?,
+        }))
+    }
 }
 
 mod deepseek;
-mod llm_proxy;
 mod opencode;
 mod openrouter;
-mod sub2api;
 
 struct Adapter {
-    host: Option<&'static str>,
+    host: &'static str,
     endpoint: &'static str,
     parse: fn(&str, &Value, crate::Sample<'_>) -> Option<AccountQuota>,
-    reports_no_limits: fn(&Value) -> bool,
 }
-const fn limits_always_expected(_: &Value) -> bool {
-    false
-}
-const ADAPTERS: &[Adapter] = &[
-    openrouter::ADAPTER,
-    deepseek::ADAPTER,
-    opencode::ADAPTER,
-    sub2api::ADAPTER,
-    llm_proxy::ADAPTER,
-];
+const ADAPTERS: &[Adapter] = &[openrouter::ADAPTER, deepseek::ADAPTER, opencode::ADAPTER];
 
-pub(super) fn probe_gateway(
+pub(crate) fn probe_gateway(
     target: &GatewayTarget,
     transport: &dyn HttpTransport,
     sample: crate::Sample<'_>,
@@ -66,6 +82,9 @@ pub(super) fn probe_gateway(
 ) -> Result<AccountQuota, ProviderDiagnostic> {
     use sha2::{Digest, Sha256};
     let agent = &target.agent;
+    if target.token.trim().is_empty() {
+        return Err(ProviderDiagnostic::new(agent, DiagnosticCode::ReadFailed));
+    }
     let base = validated_base(&target.base_url)
         .ok_or_else(|| ProviderDiagnostic::new(agent, DiagnosticCode::GatewayUnreachable))?;
     let key_digest = crate::model::hex(&Sha256::digest(target.token.trim().as_bytes()));
@@ -92,69 +111,40 @@ fn fetch(
     deadline: crate::Deadline,
 ) -> Result<AccountQuota, ProviderDiagnostic> {
     let agent = &target.agent;
-    let named = ADAPTERS
+    let adapter = ADAPTERS
         .iter()
-        .any(|a| a.host.is_some() && a.host == base.host_str());
-
+        .find(|a| Some(a.host) == base.host_str())
+        .ok_or_else(|| ProviderDiagnostic::new(agent, DiagnosticCode::GatewayUnreachable))?;
     let root = base.as_str().trim_end_matches('/');
     let root = root.strip_suffix("/v1").unwrap_or(root);
-    let mut diagnostic = ProviderDiagnostic::new(agent, DiagnosticCode::ParseFailed);
-    for adapter in ADAPTERS.iter().filter(|a| {
-        if named {
-            a.host == base.host_str()
-        } else {
-            a.host.is_none()
-        }
-    }) {
-        let root = if adapter.host == Some("openrouter.ai") {
-            root.strip_suffix("/api").unwrap_or(root)
-        } else {
-            root
-        };
-        let response = transport
-            .send(&HttpRequest {
-                method: "GET".into(),
-                url: format!("{root}{}", adapter.endpoint),
-                headers: vec![
-                    (
-                        "Authorization".into(),
-                        format!("Bearer {}", target.token.trim()),
-                    ),
-                    ("Accept".into(), "application/json".into()),
-                ],
-                body: None,
-                timeout: deadline.remaining(),
-            })
-            .map_err(|e| e.diagnostic(agent))?;
-        diagnostic = response.diagnostic(agent, sample.at_ms);
-        if response.status != 200 {
-            if matches!(response.status, 404 | 405) && diagnostic.retry_after_ms.is_none() {
-                continue;
-            }
-            return Err(diagnostic);
-        }
-        let json = serde_json::from_slice(&response.body).map_err(|_| diagnostic.clone())?;
-        if let Some(account) = (adapter.parse)(agent, &json, sample.observed()) {
-            return Ok(account);
-        }
-        if (adapter.reports_no_limits)(&json) {
-            return Err(ProviderDiagnostic::new(
-                agent,
-                DiagnosticCode::UnsupportedTier,
-            ));
-        }
+    let root = match adapter.host {
+        "openrouter.ai" => root.strip_suffix("/api").unwrap_or(root),
+        "opencode.ai" => root
+            .strip_suffix("/zen/go")
+            .or_else(|| root.strip_suffix("/zen"))
+            .unwrap_or(root),
+        "api.deepseek.com" => root.strip_suffix("/anthropic").unwrap_or(root),
+        _ => root,
+    };
+    let response = transport
+        .send(&HttpRequest {
+            method: "GET".into(),
+            url: format!("{root}{}", adapter.endpoint),
+            headers: vec![
+                (
+                    "Authorization".into(),
+                    format!("Bearer {}", target.token.trim()),
+                ),
+                ("Accept".into(), "application/json".into()),
+            ],
+            body: None,
+            timeout: deadline.remaining(),
+        })
+        .map_err(|e| e.diagnostic(agent))?;
+    let diagnostic = response.diagnostic(agent, sample.at_ms);
+    if response.status != 200 {
+        return Err(diagnostic);
     }
-    Err(diagnostic)
-}
-#[cfg(test)]
-pub(crate) fn sub2api_reports_no_limits(body: &[u8]) -> bool {
-    serde_json::from_slice(body).is_ok_and(|json| (sub2api::ADAPTER.reports_no_limits)(&json))
-}
-#[cfg(test)]
-pub(crate) fn parse_sub2api_response(
-    agent: &str,
-    body: &[u8],
-    sample: crate::Sample<'_>,
-) -> Option<AccountQuota> {
-    (sub2api::ADAPTER.parse)(agent, &serde_json::from_slice(body).ok()?, sample)
+    let json = serde_json::from_slice(&response.body).map_err(|_| diagnostic.clone())?;
+    (adapter.parse)(agent, &json, sample.observed()).ok_or(diagnostic)
 }

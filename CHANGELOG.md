@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0
+
+- Removed the sub2api and llm-proxy adapters, their endpoint probes and the standalone sub2api agent and environment configuration.
+- Added `ProbeStatus::UnsupportedGateway` to schema 2 outcomes. Claude and Codex skip all probing when their model endpoint selects an unsupported host. Consumers with exhaustive status matches must handle `unsupported_gateway`.
+- Codex discovers the active model provider and its key environment variable from `config.toml`, including profile selection. The environment base remains available when the selected provider has no configured base.
+- The new cache namespace prevents retired gateway observations from reappearing after an upgrade.
+
 ## 0.2.3
 
 - Gemini counts as present only when `~/.gemini/oauth_creds.json` exists. A `~/.gemini` directory that only holds Antigravity files no longer reads as a failed Gemini probe.

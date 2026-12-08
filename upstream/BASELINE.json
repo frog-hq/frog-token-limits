@@ -8,8 +8,7 @@
         "Sources/CodexBarCore/Providers/Claude",
         "Sources/CodexBarCore/Providers/Codex",
         "Sources/CodexBarCore/Providers/Antigravity",
-        "Sources/CodexBarCore/Providers/Gemini",
-        "Sources/CodexBarCore/Providers/Sub2API"
+        "Sources/CodexBarCore/Providers/Gemini"
       ]
     },
     {

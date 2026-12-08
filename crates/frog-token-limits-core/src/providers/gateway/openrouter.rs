@@ -1,10 +1,9 @@
 use super::{AccountQuota, Adapter, ProbeSource, QuotaLane, Value};
 use crate::model::QuotaAmount;
 pub(super) const ADAPTER: Adapter = Adapter {
-    host: Some("openrouter.ai"),
+    host: "openrouter.ai",
     endpoint: "/api/v1/key",
     parse,
-    reports_no_limits: super::limits_always_expected,
 };
 
 fn parse(agent: &str, json: &Value, sample: crate::Sample<'_>) -> Option<AccountQuota> {

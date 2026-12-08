@@ -4,6 +4,7 @@
   "outcomes": [
     {"agent": "codex", "status": "ok", "observedAtMs": 1799999900000},
     {"agent": "gemini", "status": "failed"},
+    {"agent": "claude", "status": "unsupported_gateway"},
     {"agent": "agy", "status": "absent"}
   ],
   "accounts": [{

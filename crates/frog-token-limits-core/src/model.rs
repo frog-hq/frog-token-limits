@@ -189,6 +189,7 @@ pub enum ProbeStatus {
     Ok,
     Failed,
     Absent,
+    UnsupportedGateway,
 }
 
 impl LimitsReport {

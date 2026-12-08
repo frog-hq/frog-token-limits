@@ -121,8 +121,6 @@ impl ProbeEnv {
             "ANTHROPIC_API_KEY",
             "OPENAI_BASE_URL",
             "OPENAI_API_KEY",
-            "SUB2API_BASE_URL",
-            "SUB2API_API_KEY",
             "DEEPSEEK_API_KEY",
             "DEEPSEEK_KEY",
             "OPENROUTER_API_KEY",
@@ -136,11 +134,20 @@ impl ProbeEnv {
             .get("HOME")
             .or_else(|| vars.get("USERPROFILE"))
             .map_or_else(|| PathBuf::from("."), PathBuf::from);
-        Self {
+        let mut env = Self {
             home_dir,
             vars,
             allow_cli_subprocess: true,
+        };
+        if let Ok(config) = providers::codex::Config::read(&env)
+            && let Some(key) = config.env_key()
+            && !key.is_empty()
+            && !key.contains(['=', '\0'])
+            && let Some(value) = std::env::var_os(key)
+        {
+            env.vars.insert(key.to_owned(), value);
         }
+        env
     }
 
     #[must_use]
@@ -272,6 +279,31 @@ fn failed(agent: &str, now: i64, code: DiagnosticCode) -> LimitsReport {
         vec![ProviderDiagnostic::new(agent, code)],
     )
 }
+type Readings = (Vec<AccountQuota>, Vec<ProviderDiagnostic>);
+
+fn probe_routed(
+    route: Result<providers::gateway::Gateway, ProviderDiagnostic>,
+    transport: &dyn HttpTransport,
+    sample: Sample<'_>,
+    deadline: Deadline,
+    official: impl FnOnce() -> Readings,
+) -> Option<Readings> {
+    use providers::gateway::{Gateway, probe_gateway};
+    let gateway = match route {
+        Ok(Gateway::Unsupported) => return None,
+        Ok(Gateway::Official) => return Some(official()),
+        Ok(Gateway::Supported(target)) => probe_gateway(&target, transport, sample, deadline),
+        Err(diagnostic) => Err(diagnostic),
+    };
+    let (mut accounts, mut diagnostics) = official();
+    match gateway {
+        Ok(account) => accounts.insert(0, account),
+        Err(diagnostic) if !diagnostics.contains(&diagnostic) => diagnostics.insert(0, diagnostic),
+        Err(_) => {}
+    }
+    Some((accounts, diagnostics))
+}
+
 fn probe_agent(
     agent: &str,
     env: &ProbeEnv,
@@ -288,12 +320,47 @@ fn probe_agent(
         invalid: Some(&invalid),
         ..sample
     };
-    let (accounts, mut diagnostics) = match agent {
-        "claude" => providers::claude::probe(env, transport, sample, deadline),
-        "codex" => providers::codex::probe(env, transport, sample, deadline),
-        "gemini" => providers::gemini::probe(env, transport, sample, deadline),
-        "agy" => providers::antigravity::probe(env, sample, deadline),
-        _ => providers::standalone(agent, env, transport, sample, deadline),
+    let readings = match agent {
+        "claude" => probe_routed(
+            providers::claude::detect_settings_gateway(env),
+            transport,
+            sample,
+            deadline,
+            || providers::claude::probe(env, transport, sample, deadline),
+        ),
+        "codex" => {
+            let config = providers::codex::Config::read(env);
+            let gateway = config
+                .as_ref()
+                .map_err(Clone::clone)
+                .and_then(|c| c.gateway(env));
+            probe_routed(gateway, transport, sample, deadline, || {
+                providers::codex::probe(
+                    config.and_then(|c| c.chatgpt_base()),
+                    env,
+                    transport,
+                    sample,
+                    deadline,
+                )
+            })
+        }
+        "gemini" => Some(providers::gemini::probe(env, transport, sample, deadline)),
+        "agy" => Some(providers::antigravity::probe(env, sample, deadline)),
+        _ => Some(providers::standalone(
+            agent, env, transport, sample, deadline,
+        )),
+    };
+    let Some((accounts, mut diagnostics)) = readings else {
+        return LimitsReport::new(
+            sample.at_ms,
+            vec![AgentOutcome {
+                agent: agent.into(),
+                status: ProbeStatus::UnsupportedGateway,
+                observed_at_ms: None,
+            }],
+            vec![],
+            vec![],
+        );
     };
     let now = fixed_now.unwrap_or_else(current_unix_ms);
     if invalid.into_inner() {
@@ -570,59 +637,8 @@ mod tests {
     }
 
     #[test]
-    fn sub2api_and_antigravity_parse_independent_windows() {
+    fn antigravity_parses_independent_windows() {
         let now_ms = model::parse_timestamp_str_ms("2026-12-06T18:00:00Z").unwrap_or(0);
-        let sub_body = br#"{
-            "mode": "quota_limited",
-            "status": "active",
-            "quota": { "limit": 100, "used": 25, "remaining": 75, "unit": "USD" },
-            "rate_limits": [
-                { "window": "5h", "limit": 20, "used": 5, "remaining": 15, "reset_at": "2026-12-06T21:30:00Z" }
-            ]
-        }"#;
-        let sub_acc = providers::gateway::parse_sub2api_response(
-            "claude",
-            sub_body,
-            Sample {
-                invalid: None,
-                cache_dir: None,
-                started: SystemTime::now(),
-                live_clock: false,
-                at_ms: now_ms,
-                salt: None,
-            },
-        )
-        .expect("valid success fixture");
-        assert_eq!(sub_acc.via.as_deref(), Some("sub2api"));
-        assert_eq!(sub_acc.bottleneck_used_bps, Some(2_500));
-
-        let sample = Sample {
-            invalid: None,
-            cache_dir: None,
-            started: SystemTime::now(),
-            live_clock: false,
-            at_ms: now_ms,
-            salt: None,
-        };
-        for unlimited in [
-            br#"{"mode":"unrestricted","isValid":true,"planName":"Pool","unit":"USD","remaining":-1,"subscription":{"daily_usage_usd":3,"weekly_usage_usd":9,"monthly_usage_usd":20,"daily_limit_usd":null,"weekly_limit_usd":null,"monthly_limit_usd":null}}"#.as_slice(),
-            br#"{"mode":"quota_limited","isValid":true,"status":"active"}"#.as_slice(),
-        ] {
-            assert!(providers::gateway::parse_sub2api_response("claude", unlimited, sample).is_none());
-            assert!(providers::gateway::sub2api_reports_no_limits(unlimited));
-        }
-        let wallet = br#"{"mode":"unrestricted","isValid":true,"planName":"Wallet","remaining":-1,"unit":"USD","balance":-1}"#;
-        assert!(!providers::gateway::sub2api_reports_no_limits(wallet));
-        let wallet_acc = providers::gateway::parse_sub2api_response("claude", wallet, sample)
-            .expect("wallet balance is a reading");
-        assert_eq!(
-            wallet_acc.lanes[0]
-                .amount
-                .as_ref()
-                .and_then(|a| a.remaining_micros),
-            Some(-1_000_000)
-        );
-
         let agy_body = br#"{
             "status": "SUCCESS",
             "command": {

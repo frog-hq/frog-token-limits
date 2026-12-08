@@ -80,7 +80,7 @@ fn credentials_reach_only_their_configured_origin_and_path() {
         ".claude/.credentials.json",
         r#"{"claudeAiOauth":{"accessToken":"claude-oauth"}}"#,
     );
-    fixture.put(".claude/settings.json",r#"{"env":{"ANTHROPIC_BASE_URL":"https://relay.invalid/team/v1","ANTHROPIC_API_KEY":"claude-key"}}"#);
+    fixture.put(".claude/settings.json",r#"{"env":{"ANTHROPIC_BASE_URL":"https://openrouter.ai/team/v1","ANTHROPIC_API_KEY":"claude-key"}}"#);
     fixture.put(
         ".codex/auth.json",
         r#"{"tokens":{"access_token":"codex-oauth","account_id":"synthetic-id"}}"#,
@@ -94,23 +94,18 @@ fn credentials_reach_only_their_configured_origin_and_path() {
         r#"{"access_token":"google-oauth"}"#,
     );
     for (key, value) in [
-        ("OPENAI_BASE_URL", "https://proxy.invalid:9443/v1"),
+        (
+            "OPENAI_BASE_URL",
+            "https://api.deepseek.com:9443/anthropic/v1",
+        ),
         ("OPENAI_API_KEY", "codex-key"),
-        ("SUB2API_BASE_URL", "http://127.0.0.1:8123/team"),
-        ("SUB2API_API_KEY", "sub-key"),
         ("OPENROUTER_API_KEY", "router-key"),
         ("DEEPSEEK_KEY", "deep-key"),
         ("OPENCODE_API_KEY", "go-key"),
     ] {
         fixture.set(key, value);
     }
-    let http = Recording::new(|req| {
-        if req.url.starts_with("https://proxy.invalid:9443/v1/usage") {
-            response(404, &Value::Null)
-        } else {
-            response(200, &json!({"quota":{"used":1,"limit":2}}))
-        }
-    });
+    let http = Recording::new(|_| response(200, &json!({})));
     let report = probe_live(&fixture.env, &http, None, NOW, DEFAULT_PROBE_TIMEOUT);
     assert_eq!(report.outcomes.len(), KNOWN_AGENTS.len());
     let mut actual: Vec<_> = http
@@ -138,16 +133,9 @@ fn credentials_reach_only_their_configured_origin_and_path() {
             "https://api.anthropic.com/api/oauth/usage?cedar_ember=1",
             "claude-oauth",
         ),
-        (
-            "https://relay.invalid/team/v1/usage?days=30&timezone=UTC",
-            "claude-key",
-        ),
+        ("https://openrouter.ai/team/api/v1/key", "claude-key"),
         ("https://chatgpt.com/backend-api/wham/usage", "codex-oauth"),
-        (
-            "https://proxy.invalid:9443/v1/usage?days=30&timezone=UTC",
-            "codex-key",
-        ),
-        ("https://proxy.invalid:9443/v1/quota-stats", "codex-key"),
+        ("https://api.deepseek.com:9443/user/balance", "codex-key"),
         (
             "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
             "google-oauth",
@@ -155,10 +143,6 @@ fn credentials_reach_only_their_configured_origin_and_path() {
         (
             "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota",
             "google-oauth",
-        ),
-        (
-            "http://127.0.0.1:8123/team/v1/usage?days=30&timezone=UTC",
-            "sub-key",
         ),
         ("https://openrouter.ai/api/v1/key", "router-key"),
         ("https://api.deepseek.com/user/balance", "deep-key"),
@@ -313,27 +297,20 @@ fn gemini_preserves_unknown_models_and_partial_buckets() {
     assert_eq!(report.diagnostics[0].code, DiagnosticCode::InvalidValue);
 }
 #[test]
-fn gateway_amounts_preserve_currency_unit_interval_and_expiry() {
+fn gateway_amounts_preserve_currency_and_interval() {
     let mut fixture = Fixture::new();
     fixture.set("DEEPSEEK_KEY", "synthetic");
     fixture.set("OPENROUTER_API_KEY", "synthetic");
-    fixture.set("SUB2API_BASE_URL", "https://relay.invalid");
-    fixture.set("SUB2API_API_KEY", "synthetic");
     let http = Recording::new(|r| {
         if r.url.contains("deepseek") {
             response(
                 200,
                 &json!({"balance_infos":[{"currency":"USD","total_balance":"oops"},{"currency":"CNY","total_balance":"1.234"}]}),
             )
-        } else if r.url.contains("openrouter") {
-            response(
-                200,
-                &json!({"data":{"limit":40,"usage":999,"limit_remaining":10,"limit_reset":"monthly"}}),
-            )
         } else {
             response(
                 200,
-                &json!({"subscription":{"expires_at":"2027-12-01T14:00:00Z","monthly_usage_usd":2,"monthly_limit_usd":10}}),
+                &json!({"data":{"limit":40,"usage":999,"limit_remaining":10,"limit_reset":"monthly"}}),
             )
         }
     });
@@ -355,9 +332,6 @@ fn gateway_amounts_preserve_currency_unit_interval_and_expiry() {
         router.accounts[0].lanes[0].reset_interval.as_deref(),
         Some("monthly")
     );
-    let sub = fixture.probe("sub2api", &http);
-    assert!(sub.accounts[0].expires_at_ms.is_some());
-    assert_eq!(sub.accounts[0].lanes[0].resets_at_ms, None);
     let feb = model::parse_timestamp_str_ms("2024-02-04T00:00:00Z").expect("leap year");
     assert_eq!(model::calendar_month_seconds(feb), Some(29 * 86_400));
     let http = Recording::new(|_| response(200, &json!({"data":{"limit":40}})));
@@ -408,11 +382,13 @@ fn failed_refresh_retains_last_sample_and_fresh_respects_origin_backoff() {
 }
 #[test]
 fn a_plan_that_reports_no_limits_replaces_the_retained_sample() {
-    let mut fixture = Fixture::new();
-    fixture.set("SUB2API_BASE_URL", "https://relay.invalid");
-    fixture.set("SUB2API_API_KEY", "synthetic");
-    let mut options = ProbeOptions {
-        agent_filter: Some("sub2api".into()),
+    let fixture = Fixture::new();
+    fixture.put(
+        ".gemini/oauth_creds.json",
+        r#"{"access_token":"synthetic"}"#,
+    );
+    let options = ProbeOptions {
+        agent_filter: Some("gemini".into()),
         cache_dir: Some(fixture.dir.path().join("cache")),
         now_ms: Some(NOW),
         fresh: true,
@@ -421,22 +397,119 @@ fn a_plan_that_reports_no_limits_replaces_the_retained_sample() {
     let capped = Recording::new(|_| {
         response(
             200,
-            &json!({"mode":"quota_limited","quota":{"limit":10,"used":4,"remaining":6,"unit":"USD"}}),
+            &json!({"buckets":[{"modelId":"A","remainingFraction":0.75}]}),
         )
     });
-    let first = probe_with_options(&fixture.env, &capped, &options);
-    assert_eq!(first.outcomes[0].status, ProbeStatus::Ok);
-    assert_eq!(first.accounts.len(), 1);
-    options.now_ms = Some(NOW + 1000);
+    let initial = probe_with_options(&fixture.env, &capped, &options);
+    assert_eq!(initial.outcomes[0].status, ProbeStatus::Ok);
     let unlimited = Recording::new(|_| {
         response(
             200,
-            &json!({"mode":"unrestricted","planName":"Pool","remaining":-1,"unit":"USD","subscription":{"daily_limit_usd":null}}),
+            &json!({"ineligibleTiers":[{"reasonCode":"UNSUPPORTED_CLIENT"}]}),
         )
     });
-    let after = probe_with_options(&fixture.env, &unlimited, &options);
-    assert!(after.accounts.is_empty(), "{after:?}");
-    assert_eq!(after.diagnostics[0].code, DiagnosticCode::UnsupportedTier);
+    let report = probe_with_options(&fixture.env, &unlimited, &options);
+    assert_eq!(report.diagnostics[0].code, DiagnosticCode::UnsupportedTier);
+    assert!(report.accounts.is_empty());
+}
+
+#[test]
+fn unsupported_gateways_skip_credentials_and_clear_cached_accounts() {
+    let mut fixture = Fixture::new();
+    fixture.set("ANTHROPIC_BASE_URL", "https://openrouter.ai");
+    fixture.set("ANTHROPIC_API_KEY", "synthetic");
+    let options = ProbeOptions {
+        agent_filter: Some("claude".into()),
+        cache_dir: Some(fixture.dir.path().join("cache")),
+        now_ms: Some(NOW),
+        fresh: true,
+        ..ProbeOptions::default()
+    };
+    let http = Recording::new(|_| response(200, &json!({"data":{"limit":40,"limit_remaining":2}})));
+    assert_eq!(
+        probe_with_options(&fixture.env, &http, &options)
+            .accounts
+            .len(),
+        1
+    );
+    fixture.put(
+        ".claude/.credentials.json",
+        r#"{"claudeAiOauth":{"accessToken":"synthetic"}}"#,
+    );
+    fixture.set("ANTHROPIC_BASE_URL", "https://openrouter.ai.example/v1");
+    let report = probe_with_options(&fixture.env, &http, &options);
+    assert_eq!(report.outcomes[0].status, ProbeStatus::UnsupportedGateway);
+    assert!(report.accounts.is_empty());
+    assert!(report.diagnostics.is_empty());
+    assert_eq!(http.requests().len(), 1);
+    assert_eq!(
+        probe_cached_only(options.cache_dir.as_ref().expect("cache"), NOW),
+        Some(report)
+    );
+
+    fixture.env.vars.clear();
+    fixture.put(
+        ".claude/settings.json",
+        r#"{"env":{"ANTHROPIC_BASE_URL":"http://localhost:8080/v1"}}"#,
+    );
+    fixture.put(
+        ".codex/auth.json",
+        r#"{"tokens":{"access_token":"synthetic"}}"#,
+    );
+    fixture.set("OPENAI_BASE_URL", "https://custom.invalid/v1");
+    for agent in ["claude", "codex"] {
+        assert_eq!(
+            fixture.probe(agent, &http).outcomes[0].status,
+            ProbeStatus::UnsupportedGateway
+        );
+    }
+    assert_eq!(http.requests().len(), 1);
+}
+
+#[test]
+fn codex_uses_the_selected_model_provider_and_its_key() {
+    let mut fixture = Fixture::new();
+    fixture.set("OPENAI_BASE_URL", "https://unused.invalid");
+    fixture.set("GO_KEY", "synthetic-go");
+    let config = "model_provider='custom'\n[model_providers.custom]\nbase_url='https://custom.invalid'\n[model_providers.go]\nbase_url='https://opencode.ai/zen/go/v1'\nenv_key='GO_KEY'\n[profiles.work]\nmodel_provider='go'";
+    fixture.put(".codex/config.toml", config);
+    let http = Recording::new(|_| {
+        response(
+            200,
+            &json!({"usage":{"rolling":{"percent":12},"weeklyUsage":{"usagePercent":34},"monthly":{"percent":56}}}),
+        )
+    });
+    assert_eq!(
+        fixture.probe("codex", &http).outcomes[0].status,
+        ProbeStatus::UnsupportedGateway
+    );
+    assert!(http.requests().is_empty());
+    fixture.put(".codex/config.toml", &format!("profile='work'\n{config}"));
+    let report = fixture.probe("codex", &http);
+    let account = &report.accounts[0];
+    assert_eq!(account.plan.as_deref(), Some("Go"));
+    let windows: Vec<_> = account
+        .lanes
+        .iter()
+        .map(|l| (l.id.as_str(), l.used_bps, l.window_seconds))
+        .collect();
+    assert_eq!(
+        windows,
+        [
+            ("5h", Some(1200), Some(18_000)),
+            ("7d", Some(3400), Some(604_800)),
+            ("month", Some(5600), model::calendar_month_seconds(NOW))
+        ]
+    );
+    assert!(account.lanes.iter().all(|l| l.amount.is_none()));
+    let requests = http.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].url, "https://opencode.ai/zen/go/v1/usage");
+    assert!(
+        requests[0]
+            .headers
+            .contains(&("Authorization".into(), "Bearer synthetic-go".into()))
+    );
 }
 
 #[test]

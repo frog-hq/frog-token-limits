@@ -100,8 +100,20 @@ fn print_human_report(report: &LimitsReport, now_ms: i64) {
     for diag in &report.diagnostics {
         eprintln!("{}: {:?}", terminal_safe(&diag.agent), diag.code);
     }
+    let mut showed_gateway = false;
+    for outcome in &report.outcomes {
+        if outcome.status == frog_token_limits_core::ProbeStatus::UnsupportedGateway {
+            println!(
+                "{}: Gateway doesn't report limits",
+                terminal_safe(&outcome.agent)
+            );
+            showed_gateway = true;
+        }
+    }
     if report.accounts.is_empty() {
-        println!("No quota observations available.");
+        if !showed_gateway {
+            println!("No quota observations available.");
+        }
         return;
     }
     println!(

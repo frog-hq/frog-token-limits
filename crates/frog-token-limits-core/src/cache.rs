@@ -64,7 +64,7 @@ fn atomic(dir: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 fn namespace(root: &Path, salt: Option<&[u8]>) -> PathBuf {
-    let key = crate::account_scope_hash("cache", "namespace", salt);
+    let key = crate::account_scope_hash("cache", "namespace:0.3", salt);
     root.join("limits-v2").join(key.unwrap_or_default())
 }
 fn read(path: &Path) -> Option<LimitsReport> {

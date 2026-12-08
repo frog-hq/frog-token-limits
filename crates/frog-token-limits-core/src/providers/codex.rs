@@ -13,7 +13,7 @@ use crate::{
         AccountQuota, DiagnosticCode, ProbeSource, ProviderDiagnostic, QuotaAmount, QuotaLane,
         parse_timestamp_ms, provider_scope, slugify,
     },
-    providers::gateway::{GatewayTarget, is_official_provider_host, probe_gateway},
+    providers::gateway::Gateway,
     subprocess::{find_in_path, run_bounded},
 };
 
@@ -30,7 +30,8 @@ pub struct CodexAuth {
 }
 
 #[must_use]
-pub fn probe(
+pub(crate) fn probe(
+    base: Result<String, ProviderDiagnostic>,
     env: &ProbeEnv,
     transport: &dyn HttpTransport,
     sample: crate::Sample<'_>,
@@ -44,27 +45,6 @@ pub fn probe(
         .var("CODEX_HOME")
         .map_or_else(|| env.home_dir.join(".codex"), PathBuf::from);
 
-    if let (Some(base), Some(tok)) = (env.var("OPENAI_BASE_URL"), env.var("OPENAI_API_KEY"))
-        && !base.trim().is_empty()
-        && !tok.trim().is_empty()
-        && !is_official_provider_host(&base)
-    {
-        match probe_gateway(
-            &GatewayTarget {
-                agent: "codex".to_owned(),
-                base_url: base,
-                token: tok,
-            },
-            transport,
-            sample,
-            deadline,
-        ) {
-            Ok(acc) => accounts.push(acc),
-            Err(diag) => diagnostics.push(diag),
-        }
-    }
-
-    let base = read_chatgpt_base_url(&codex_home);
     let auth = load_codex_auth(&codex_home, now_ms);
     let mut live = None;
     let rpc_base = base.as_ref().ok().cloned();
@@ -101,35 +81,79 @@ pub fn probe(
     (accounts, diagnostics)
 }
 
-fn read_chatgpt_base_url(home: &Path) -> Result<String, ProviderDiagnostic> {
-    let invalid = || ProviderDiagnostic::new("codex", DiagnosticCode::ParseFailed);
-    let Some(raw) = crate::read_optional(&home.join("config.toml"), "codex")? else {
-        return Ok(DEFAULT_WHAM_BASE.to_owned());
-    };
-    let config: toml::Table = toml::from_str(&raw).map_err(|_| invalid())?;
-    let profile = config
-        .get("profile")
-        .map(|p| p.as_str().ok_or_else(invalid))
-        .transpose()?;
-    let active = profile
-        .map(|name| {
-            config
-                .get("profiles")
-                .and_then(|p| p.get(name))
-                .and_then(toml::Value::as_table)
-                .ok_or_else(invalid)
-        })
-        .transpose()?;
-    let value = active
-        .and_then(|p| p.get("chatgpt_base_url"))
-        .or_else(|| config.get("chatgpt_base_url"));
-    let Some(value) = value else {
-        return Ok(DEFAULT_WHAM_BASE.to_owned());
-    };
-    let url = crate::http::validated_base(value.as_str().ok_or_else(invalid)?)
-        .filter(|u| u.scheme() == "https")
-        .ok_or_else(invalid)?;
-    Ok(url.as_str().trim_end_matches('/').to_owned())
+pub(crate) struct Config(toml::Table);
+
+impl Config {
+    pub(crate) fn read(env: &ProbeEnv) -> Result<Self, ProviderDiagnostic> {
+        let home = env
+            .var("CODEX_HOME")
+            .map_or_else(|| env.home_dir.join(".codex"), PathBuf::from);
+        let raw = crate::read_optional(&home.join("config.toml"), "codex")?.unwrap_or_default();
+        toml::from_str(&raw).map(Self).map_err(|_| Self::invalid())
+    }
+
+    fn invalid() -> ProviderDiagnostic {
+        ProviderDiagnostic::new("codex", DiagnosticCode::ParseFailed)
+    }
+
+    fn setting(&self, key: &str) -> Result<Option<&str>, ProviderDiagnostic> {
+        let profile = self
+            .0
+            .get("profile")
+            .map(|p| p.as_str().ok_or_else(Self::invalid))
+            .transpose()?;
+        let active = profile
+            .map(|name| self.0.get("profiles")?.get(name)?.as_table())
+            .map(|p| p.ok_or_else(Self::invalid))
+            .transpose()?;
+        active
+            .and_then(|p| p.get(key))
+            .or_else(|| self.0.get(key))
+            .map(|v| v.as_str().ok_or_else(Self::invalid))
+            .transpose()
+    }
+
+    fn provider(&self) -> Result<Option<&toml::Value>, ProviderDiagnostic> {
+        Ok(self
+            .setting("model_provider")?
+            .and_then(|name| self.0.get("model_providers")?.get(name)))
+    }
+
+    pub(crate) fn env_key(&self) -> Option<&str> {
+        self.provider().ok()??.get("env_key")?.as_str()
+    }
+
+    pub(crate) fn gateway(&self, env: &ProbeEnv) -> Result<Gateway, ProviderDiagnostic> {
+        if let Some(provider) = self.provider()?
+            && let Some(base) = provider.get("base_url")
+        {
+            let key = provider
+                .get("env_key")
+                .map(|k| k.as_str().ok_or_else(Self::invalid))
+                .transpose()?
+                .unwrap_or("OPENAI_API_KEY");
+            return Gateway::classify(
+                "codex",
+                base.as_str().ok_or_else(Self::invalid)?,
+                env.var(key),
+            );
+        }
+        if let Some(base) = env.var("OPENAI_BASE_URL") {
+            return Gateway::classify("codex", &base, env.var("OPENAI_API_KEY"));
+        }
+        Ok(Gateway::Official)
+    }
+
+    pub(crate) fn chatgpt_base(&self) -> Result<String, ProviderDiagnostic> {
+        let invalid = Self::invalid;
+        let Some(value) = self.setting("chatgpt_base_url")? else {
+            return Ok(DEFAULT_WHAM_BASE.to_owned());
+        };
+        let url = crate::http::validated_base(value)
+            .filter(|u| u.scheme() == "https")
+            .ok_or_else(invalid)?;
+        Ok(url.as_str().trim_end_matches('/').to_owned())
+    }
 }
 
 fn load_codex_auth(
