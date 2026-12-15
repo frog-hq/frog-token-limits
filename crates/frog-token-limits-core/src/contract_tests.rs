@@ -240,6 +240,69 @@ fn absent_parse_failure_and_http_statuses_are_distinct() {
     );
     assert_eq!(http.requests().len(), 1);
 }
+
+#[test]
+fn unauthenticated_config_dirs_and_installed_binaries_report_absent_not_read_failed() {
+    let mut fixture = Fixture::new();
+    let http = Recording::new(|_| response(500, &Value::Null));
+    fixture.put(".claude/settings.json", "{}");
+    fixture.put(".claude/projects/demo/s1.jsonl", "{}");
+    fixture.put(".codex/config.toml", "");
+    fixture.put(".gemini/settings.json", "{}");
+    fixture.set(
+        "CLAUDE_CONFIG_DIR",
+        &fixture.dir.path().join(".claude").display().to_string(),
+    );
+    fixture.set(
+        "CODEX_HOME",
+        &fixture.dir.path().join(".codex").display().to_string(),
+    );
+    let bin_dir = fixture.dir.path().join("bin");
+    fs::create_dir_all(&bin_dir).expect("bin dir");
+    for (tool, body) in [
+        ("claude", "#!/bin/sh\necho 'not logged in' >&2\nexit 1\n"),
+        (
+            "codex",
+            "#!/bin/sh\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}' '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"account\":null,\"requiresOpenaiAuth\":true}}' '{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32000,\"message\":\"Not signed in\"}}'\n",
+        ),
+        (
+            "agy",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'agy 1.2.0'; exit 0; fi\necho '{\"status\":\"ERROR\",\"code\":\"AUTH_REQUIRED\",\"message\":\"Not logged in\"}'\nexit 1\n",
+        ),
+    ] {
+        let script = bin_dir.join(tool);
+        fs::write(&script, body).expect("stub");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).expect("chmod");
+        }
+    }
+    fixture.set("PATH", &bin_dir.display().to_string());
+    for allow_subprocesses in [false, true] {
+        fixture.env.allow_cli_subprocess = allow_subprocesses;
+        let report = probe_live(&fixture.env, &http, None, NOW, DEFAULT_PROBE_TIMEOUT);
+        for outcome in &report.outcomes {
+            assert_eq!(
+                outcome.status,
+                ProbeStatus::Absent,
+                "agent {} fabricated failure without local credentials (subprocesses={allow_subprocesses})",
+                outcome.agent
+            );
+        }
+        assert!(report.diagnostics.is_empty());
+        assert!(http.requests().is_empty());
+    }
+
+    let signed_out_rpc = br#"{"jsonrpc":"2.0","id":1,"result":{}}
+{"jsonrpc":"2.0","id":2,"result":{"account":null,"requiresOpenaiAuth":true}}
+{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"Not signed in"}}
+"#;
+    assert_eq!(
+        providers::codex::parse_app_server_stdout(signed_out_rpc, sample()),
+        None
+    );
+}
 #[test]
 fn historical_log_observation_survives_projection_and_has_local_scope() {
     let fixture = Fixture::new();

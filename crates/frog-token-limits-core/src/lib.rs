@@ -414,15 +414,8 @@ fn probe_agent(
     let status = if observed_at_ms.is_some() {
         ProbeStatus::Ok
     } else {
-        if diagnostics.is_empty() && (deadline.remaining().is_zero() || present(agent, env)) {
-            diagnostics.push(ProviderDiagnostic::new(
-                agent,
-                if deadline.remaining().is_zero() {
-                    DiagnosticCode::ProbeTimeout
-                } else {
-                    DiagnosticCode::ReadFailed
-                },
-            ));
+        if diagnostics.is_empty() && deadline.remaining().is_zero() {
+            diagnostics.push(ProviderDiagnostic::new(agent, DiagnosticCode::ProbeTimeout));
         }
         if diagnostics.is_empty() {
             ProbeStatus::Absent
@@ -443,37 +436,6 @@ fn probe_agent(
 }
 const GEMINI_OAUTH_CREDENTIALS: &str = ".gemini/oauth_creds.json";
 
-fn present(agent: &str, env: &ProbeEnv) -> bool {
-    if agent == "gemini" {
-        return env
-            .home_dir
-            .join(GEMINI_OAUTH_CREDENTIALS)
-            .try_exists()
-            .unwrap_or(true);
-    }
-    let (binary, dir, keys): (&str, &str, &[&str]) = match agent {
-        "claude" => (
-            "claude",
-            ".claude",
-            &[
-                "CLAUDE_CONFIG_DIR",
-                "ANTHROPIC_BASE_URL",
-                "ANTHROPIC_API_KEY",
-                "ANTHROPIC_AUTH_TOKEN",
-            ],
-        ),
-        "codex" => (
-            "codex",
-            ".codex",
-            &["CODEX_HOME", "OPENAI_BASE_URL", "OPENAI_API_KEY"],
-        ),
-        "agy" => ("agy", ".gemini/antigravity", &["ANTIGRAVITY_CLI_PATH"]),
-        _ => return false,
-    };
-    keys.iter().any(|k| env.nonblank_var(k).is_some())
-        || env.home_dir.join(dir).try_exists().unwrap_or(true)
-        || subprocess::find_in_path(binary, env.path_os()).is_some()
-}
 fn read_optional(path: &Path, agent: &str) -> Result<Option<String>, ProviderDiagnostic> {
     use std::io::{self, Read as _};
     let fail = || ProviderDiagnostic::new(agent, DiagnosticCode::ReadFailed);

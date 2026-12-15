@@ -26,7 +26,7 @@ pub fn probe(
     };
     let failed = |code| (Vec::new(), vec![ProviderDiagnostic::new("agy", code)]);
     if !env.allow_cli_subprocess {
-        return failed(DiagnosticCode::ReadFailed);
+        return (Vec::new(), Vec::new());
     }
     if !supports_usage_print(&binary, env, deadline) {
         return failed(if deadline.remaining().is_zero() {
@@ -83,12 +83,31 @@ pub fn probe(
         Ok(out) if out.exit_code == Some(0) => {
             if let Some(acc) = parse_cli_usage_report(&out.stdout, sample.observed().at_ms) {
                 (vec![acc], Vec::new())
+            } else if is_unauthenticated_cli_output(&out.stdout) {
+                (Vec::new(), Vec::new())
             } else {
                 failed(DiagnosticCode::ParseFailed)
             }
         }
+        Ok(out) if is_unauthenticated_cli_output(&out.stdout) => (Vec::new(), Vec::new()),
         _ => failed(DiagnosticCode::ReadFailed),
     }
+}
+
+fn is_unauthenticated_cli_output(stdout: &[u8]) -> bool {
+    const MARKERS: [&str; 7] = [
+        "unauthenticated",
+        "auth_required",
+        "not logged in",
+        "not signed in",
+        "login required",
+        "please sign in",
+        "please log in",
+    ];
+    std::str::from_utf8(stdout)
+        .ok()
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|lower| MARKERS.iter().any(|marker| lower.contains(marker)))
 }
 
 fn resolve_agy_binary(env: &ProbeEnv) -> Option<PathBuf> {

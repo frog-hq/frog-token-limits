@@ -70,7 +70,8 @@ pub(crate) fn probe(
         && let Some(bin) = find_in_path("codex", env.path_os())
     {
         match probe_app_server_rpc(&bin, &codex_home, &base, env, sample, deadline) {
-            Ok(acc) => live = Some(acc),
+            Ok(Some(acc)) => live = Some(acc),
+            Ok(None) => {}
             Err(diag) => diagnostics.push(diag),
         }
     }
@@ -475,7 +476,7 @@ fn probe_app_server_rpc(
     env: &ProbeEnv,
     sample: crate::Sample<'_>,
     deadline: crate::Deadline,
-) -> Result<AccountQuota, ProviderDiagnostic> {
+) -> Result<Option<AccountQuota>, ProviderDiagnostic> {
     let _origin_guard = if let Some(root) = sample.cache_dir {
         let gate = crate::cache::OriginGate::open(root, base, deadline)
             .map_err(|e| e.diagnostic("codex"))?;
@@ -531,8 +532,60 @@ fn probe_app_server_rpc(
             DiagnosticCode::ProbeTimeout,
         ));
     }
-    parse_app_server_stdout(&out.stdout, sample.observed())
-        .ok_or_else(|| ProviderDiagnostic::new("codex", DiagnosticCode::ParseFailed))
+    parse_app_server_rpc_outcome(&out.stdout, sample.observed())
+}
+
+fn parse_app_server_rpc_outcome(
+    stdout: &[u8],
+    sample: crate::Sample<'_>,
+) -> Result<Option<AccountQuota>, ProviderDiagnostic> {
+    if let Some(account) = parse_app_server_stdout(stdout, sample) {
+        return Ok(Some(account));
+    }
+    if is_unauthenticated_app_server_stdout(stdout) {
+        return Ok(None);
+    }
+    Err(ProviderDiagnostic::new(
+        "codex",
+        DiagnosticCode::ParseFailed,
+    ))
+}
+
+fn is_unauthenticated_app_server_stdout(stdout: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(stdout) else {
+        return false;
+    };
+    let mut saw_signed_out_account = false;
+    let mut saw_signed_in_account = false;
+    let mut saw_rate_error = false;
+    for line in text.lines() {
+        let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        match msg.get("id").and_then(Value::as_i64) {
+            Some(2) => {
+                if let Some(res) = msg.get("result") {
+                    if res.get("account").is_some_and(Value::is_null)
+                        || (res.get("requiresOpenaiAuth") == Some(&Value::Bool(true))
+                            && !res.get("account").is_some_and(Value::is_object))
+                    {
+                        saw_signed_out_account = true;
+                    } else if res
+                        .get("account")
+                        .and_then(Value::as_object)
+                        .is_some_and(|a| !a.is_empty())
+                    {
+                        saw_signed_in_account = true;
+                    }
+                }
+            }
+            Some(3) if msg.get("error").is_some() => {
+                saw_rate_error = true;
+            }
+            _ => {}
+        }
+    }
+    !saw_signed_in_account && (saw_signed_out_account || saw_rate_error)
 }
 
 #[must_use]
