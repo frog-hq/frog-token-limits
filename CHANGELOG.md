@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- An agent that is installed but has no sign-in on this machine is `absent`, not `failed`: a configuration directory, session logs or a binary on `PATH` no longer count as a failed read on their own. Missing credentials stay silent; unreadable, malformed or expired credentials, a locked keychain and a timeout keep their diagnostics.
+- Codex: when `account/read` of the app-server answers that no account is signed in, the probe is `absent`. An error reply, a missing reply or a failed rate-limit read of a signed-in account stays `parse_failed`.
+- Antigravity: `ANTIGRAVITY_CLI_PATH` naming a file that cannot run is `read_failed`; leftover files without a CLI are `absent`.
+
 ## 0.3.0
 
 - Removed the sub2api and llm-proxy adapters, their endpoint probes and the standalone sub2api agent and environment configuration.

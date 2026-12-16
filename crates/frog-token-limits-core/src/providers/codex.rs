@@ -535,14 +535,14 @@ fn probe_app_server_rpc(
     parse_app_server_rpc_outcome(&out.stdout, sample.observed())
 }
 
-fn parse_app_server_rpc_outcome(
+pub(crate) fn parse_app_server_rpc_outcome(
     stdout: &[u8],
     sample: crate::Sample<'_>,
 ) -> Result<Option<AccountQuota>, ProviderDiagnostic> {
     if let Some(account) = parse_app_server_stdout(stdout, sample) {
         return Ok(Some(account));
     }
-    if is_unauthenticated_app_server_stdout(stdout) {
+    if app_server_reports_signed_out(stdout) {
         return Ok(None);
     }
     Err(ProviderDiagnostic::new(
@@ -551,41 +551,22 @@ fn parse_app_server_rpc_outcome(
     ))
 }
 
-fn is_unauthenticated_app_server_stdout(stdout: &[u8]) -> bool {
+/// Whether `account/read` answered with a result that names no account. An
+/// error reply, a missing reply and a failed rate-limit read say nothing
+/// about the sign-in and stay failures.
+fn app_server_reports_signed_out(stdout: &[u8]) -> bool {
     let Ok(text) = std::str::from_utf8(stdout) else {
         return false;
     };
-    let mut saw_signed_out_account = false;
-    let mut saw_signed_in_account = false;
-    let mut saw_rate_error = false;
-    for line in text.lines() {
-        let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
-            continue;
-        };
-        match msg.get("id").and_then(Value::as_i64) {
-            Some(2) => {
-                if let Some(res) = msg.get("result") {
-                    if res.get("account").is_some_and(Value::is_null)
-                        || (res.get("requiresOpenaiAuth") == Some(&Value::Bool(true))
-                            && !res.get("account").is_some_and(Value::is_object))
-                    {
-                        saw_signed_out_account = true;
-                    } else if res
-                        .get("account")
-                        .and_then(Value::as_object)
-                        .is_some_and(|a| !a.is_empty())
-                    {
-                        saw_signed_in_account = true;
-                    }
-                }
-            }
-            Some(3) if msg.get("error").is_some() => {
-                saw_rate_error = true;
-            }
-            _ => {}
-        }
-    }
-    !saw_signed_in_account && (saw_signed_out_account || saw_rate_error)
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
+        .any(|msg| {
+            msg.get("id").and_then(Value::as_i64) == Some(2)
+                && msg
+                    .get("result")
+                    .and_then(|result| result.get("account"))
+                    .is_some_and(Value::is_null)
+        })
 }
 
 #[must_use]

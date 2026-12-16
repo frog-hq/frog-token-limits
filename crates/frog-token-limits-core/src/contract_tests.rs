@@ -242,13 +242,14 @@ fn absent_parse_failure_and_http_statuses_are_distinct() {
 }
 
 #[test]
-fn unauthenticated_config_dirs_and_installed_binaries_report_absent_not_read_failed() {
+fn an_agent_installed_but_not_signed_in_is_absent() {
     let mut fixture = Fixture::new();
     let http = Recording::new(|_| response(500, &Value::Null));
     fixture.put(".claude/settings.json", "{}");
     fixture.put(".claude/projects/demo/s1.jsonl", "{}");
     fixture.put(".codex/config.toml", "");
     fixture.put(".gemini/settings.json", "{}");
+    fixture.put(".gemini/antigravity/installation_id", "0");
     fixture.set(
         "CLAUDE_CONFIG_DIR",
         &fixture.dir.path().join(".claude").display().to_string(),
@@ -257,28 +258,9 @@ fn unauthenticated_config_dirs_and_installed_binaries_report_absent_not_read_fai
         "CODEX_HOME",
         &fixture.dir.path().join(".codex").display().to_string(),
     );
-    let bin_dir = fixture.dir.path().join("bin");
-    fs::create_dir_all(&bin_dir).expect("bin dir");
-    for (tool, body) in [
-        ("claude", "#!/bin/sh\necho 'not logged in' >&2\nexit 1\n"),
-        (
-            "codex",
-            "#!/bin/sh\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}' '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"account\":null,\"requiresOpenaiAuth\":true}}' '{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32000,\"message\":\"Not signed in\"}}'\n",
-        ),
-        (
-            "agy",
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'agy 1.2.0'; exit 0; fi\necho '{\"status\":\"ERROR\",\"code\":\"AUTH_REQUIRED\",\"message\":\"Not logged in\"}'\nexit 1\n",
-        ),
-    ] {
-        let script = bin_dir.join(tool);
-        fs::write(&script, body).expect("stub");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).expect("chmod");
-        }
-    }
-    fixture.set("PATH", &bin_dir.display().to_string());
+    let no_tools = fixture.dir.path().join("bin");
+    fs::create_dir_all(&no_tools).expect("empty PATH directory");
+    fixture.set("PATH", &no_tools.display().to_string());
     for allow_subprocesses in [false, true] {
         fixture.env.allow_cli_subprocess = allow_subprocesses;
         let report = probe_live(&fixture.env, &http, None, NOW, DEFAULT_PROBE_TIMEOUT);
@@ -286,23 +268,84 @@ fn unauthenticated_config_dirs_and_installed_binaries_report_absent_not_read_fai
             assert_eq!(
                 outcome.status,
                 ProbeStatus::Absent,
-                "agent {} fabricated failure without local credentials (subprocesses={allow_subprocesses})",
+                "{} has files here and no sign-in (subprocesses={allow_subprocesses})",
                 outcome.agent
             );
         }
         assert!(report.diagnostics.is_empty());
         assert!(http.requests().is_empty());
     }
+}
 
-    let signed_out_rpc = br#"{"jsonrpc":"2.0","id":1,"result":{}}
-{"jsonrpc":"2.0","id":2,"result":{"account":null,"requiresOpenaiAuth":true}}
-{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"Not signed in"}}
+#[test]
+fn only_an_account_read_that_names_no_account_reads_as_signed_out_codex() {
+    let outcome = |stdout: &str| {
+        providers::codex::parse_app_server_rpc_outcome(stdout.as_bytes(), sample())
+            .map(|account| account.is_some())
+            .map_err(|diagnostic| diagnostic.code)
+    };
+    let signed_out = r#"{"id":1,"result":{"userAgent":"frog-token-limits/0.177.4","codexHome":"/home/u/.codex","platformFamily":"unix","platformOs":"linux"}}
+{"method":"remoteControl/status/changed","params":{"status":"disabled"},"emittedAtMs":1797406913628}
+{"id":2,"result":{"account":null,"userId":null,"requiresOpenaiAuth":true,"workspaceRouting":null}}
+{"error":{"code":-32600,"message":"codex account authentication required to read rate limits"},"id":3}
 "#;
     assert_eq!(
-        providers::codex::parse_app_server_stdout(signed_out_rpc, sample()),
-        None
+        outcome(signed_out),
+        Ok(false),
+        "codex 0.177.4 with an empty CODEX_HOME"
+    );
+    for (case, stdout) in [
+        (
+            "both reads failed",
+            r#"{"id":2,"error":{"code":-32603,"message":"Read failed"}}
+{"id":3,"error":{"code":-32603,"message":"Internal error"}}
+"#,
+        ),
+        (
+            "no account reply",
+            r#"{"id":3,"error":{"code":-32603,"message":"Internal error"}}
+"#,
+        ),
+        (
+            "signed in, rate limits failed",
+            r#"{"id":2,"result":{"account":{"type":"chatgpt","planType":"pro"},"requiresOpenaiAuth":true}}
+{"id":3,"error":{"code":-32603,"message":"Internal error"}}
+"#,
+        ),
+        ("nothing", ""),
+    ] {
+        assert_eq!(outcome(stdout), Err(DiagnosticCode::ParseFailed), "{case}");
+    }
+}
+
+#[test]
+fn an_antigravity_path_that_cannot_run_is_a_failure_and_leftover_files_are_not() {
+    let mut fixture = Fixture::new();
+    let http = Recording::new(|_| response(500, &Value::Null));
+    fixture.put(".gemini/antigravity/installation_id", "0");
+    let no_tools = fixture.dir.path().join("bin");
+    fs::create_dir_all(&no_tools).expect("empty PATH directory");
+    fixture.set("PATH", &no_tools.display().to_string());
+    assert_eq!(
+        fixture.probe("agy", &http).outcomes[0].status,
+        ProbeStatus::Absent
+    );
+    fixture.set(
+        "ANTIGRAVITY_CLI_PATH",
+        &no_tools.join("agy").display().to_string(),
+    );
+    let report = fixture.probe("agy", &http);
+    assert_eq!(report.outcomes[0].status, ProbeStatus::Failed);
+    assert_eq!(
+        report
+            .diagnostics
+            .iter()
+            .map(|d| d.code)
+            .collect::<Vec<_>>(),
+        [DiagnosticCode::ReadFailed]
     );
 }
+
 #[test]
 fn historical_log_observation_survives_projection_and_has_local_scope() {
     let fixture = Fixture::new();
