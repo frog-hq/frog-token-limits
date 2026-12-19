@@ -95,4 +95,10 @@ Add `scope_salt` to explicit `ProbeOptions` literals or use `..Default::default(
 
 `cargo run --locked -p xtask -- upstream-watch` shallow-fetches the reviewed commits and current upstream HEADs. It compares the tree entries under the paths in `upstream/BASELINE.json`. Changes and Git failures exit nonzero. Identical watched paths succeed even when other parts of a repository have changed.
 
+## Related
+
+- **[Frog](https://usefrog.app)** — Run Claude Code, Codex, Gemini CLI, Antigravity CLI, OpenCode, and any CLI coding agent on your own machine over SSH, and inspect live subscription quota windows and hourly token usage from iOS, Android, or the browser (`frog usage limits` · [Token usage docs](https://usefrog.app/docs/usage)).
+- **[`frog-hq/frog-token-usage`](https://github.com/frog-hq/frog-token-usage)** — Local-first hourly token usage and public API list-price cost accounting for AI coding agents.
+- **[`frog-hq/frog-releases`](https://github.com/frog-hq/frog-releases)** — Signed `frog` CLI and host releases (`curl -fsSL https://usefrog.app/install | sh`).
+
 Dual-licensed under MIT or Apache-2.0.
